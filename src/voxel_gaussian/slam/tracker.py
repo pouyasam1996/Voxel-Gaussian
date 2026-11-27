@@ -38,7 +38,7 @@ from voxel_gaussian.common.config import SlamConfig, TSDFConfig
 from voxel_gaussian.slam.dense_odometry import DenseOdometry
 from voxel_gaussian.slam.features import (
     OrbExtractor,
-    hamming,
+    hamming_distances,
     match,
     pose_change,
     refine_pose_with_depth,
@@ -657,7 +657,7 @@ class Tracker:
         pixel_distance = np.linalg.norm(
             projected[:, None, :] - keyframe.features.pixels[None, :, :], axis=2
         )
-        descriptor_distance = hamming(
+        descriptor_distance = hamming_distances(
             old.features.descriptors[old_features], keyframe.features.descriptors
         )
         # A pair is allowed only if close in the image AND similar-looking; its score is

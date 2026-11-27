@@ -15,21 +15,26 @@ from voxel_gaussian.slam.schema import Features
 class OrbExtractor:
     """Finds ORB features in a colour image and reads their depth (0 on object edges)."""
 
-    def __init__(self, config: OrbOdometryConfig, depth_max: float, edge_depth_ratio: float):
+    def __init__(self, config: OrbOdometryConfig, max_depth: float, max_depth_spread_ratio: float):
+        # ORB looks for corners on an image pyramid (each level `scale_factor` smaller), so
+        # the same corner is found whether the camera is near or far.
         self.orb = cv2.ORB.create(
             nfeatures=config.features, scaleFactor=config.scale_factor, nlevels=config.levels
         )
-        self.depth_max, self.edge_ratio = depth_max, edge_depth_ratio
-        self.neighbourhood_kernel = np.ones((3, 3), np.uint8)
+        self.max_depth = max_depth  # metres; the sensor is unreliable beyond this
+        # How much the depth may vary around a feature, as a fraction of its own depth,
+        # before it counts as sitting on an object edge (see depth_at).
+        self.max_depth_spread_ratio = max_depth_spread_ratio
+        self.neighbourhood_3x3 = np.ones((3, 3), np.uint8)
 
     def __call__(self, color: np.ndarray, depth: np.ndarray) -> Features:
         """ORB features of an RGB image, with the depth at each one (0 = untrusted)."""
-        gray = cv2.cvtColor(color, cv2.COLOR_RGB2GRAY)
-        keypoints, descriptors = self.orb.detectAndCompute(gray, None)
-        if descriptors is None:  # no corners at all (e.g. a blank wall)
+        grayscale_image = cv2.cvtColor(color, cv2.COLOR_RGB2GRAY)  # ORB works on brightness
+        keypoints, descriptors = self.orb.detectAndCompute(grayscale_image, None)
+        if descriptors is None:  # no corners at all (e.g. a blank wall): zero features
             empty = np.zeros(0)
             return Features(np.zeros((0, 2)), empty.astype(int), np.zeros((0, 32), np.uint8), empty)
-        pixels = np.array([keypoint.pt for keypoint in keypoints], np.float64)
+        pixels = np.array([keypoint.pt for keypoint in keypoints], np.float64)  # (x, y)
         pyramid_level = np.array([keypoint.octave for keypoint in keypoints], int)
         return Features(pixels, pyramid_level, descriptors, self.depth_at(depth, pixels))
 
@@ -38,48 +43,57 @@ class OrbExtractor:
 
         Corners often sit on object edges, where the nearest pixel may belong to the object or
         to the background behind it. A feature is kept only if its 3x3 neighbourhood has depth
-        everywhere and spans less than `edge_ratio` of the depth (5% = 10 cm at 2 m).
+        everywhere and spans less than `max_depth_spread_ratio` of the depth (5% = 10 cm at
+        2 m).
         """
-        # smallest depth around each pixel (0 if any is missing), and the largest
-        nearest_around = cv2.erode(depth, self.neighbourhood_kernel)
-        farthest_around = cv2.dilate(depth, self.neighbourhood_kernel)
+        # For every pixel: the smallest depth in its 3x3 neighbourhood (0 if any pixel there
+        # has no depth) and the largest. Their difference is how much the depth jumps nearby.
+        nearest_around = cv2.erode(depth, self.neighbourhood_3x3)
+        farthest_around = cv2.dilate(depth, self.neighbourhood_3x3)
+        # each feature's nearest pixel (feature positions are sub-pixel)
         columns = np.clip(np.round(pixels[:, 0]).astype(int), 0, depth.shape[1] - 1)
         rows = np.clip(np.round(pixels[:, 1]).astype(int), 0, depth.shape[0] - 1)
         depth_values = depth[rows, columns]
         nearest_around = nearest_around[rows, columns]
         farthest_around = farthest_around[rows, columns]
         trusted = (
-            (depth_values > 0)
-            & (depth_values < self.depth_max)
-            & (nearest_around > 0)
-            & (farthest_around - nearest_around <= self.edge_ratio * depth_values)
+            (depth_values > 0)  # the sensor measured something here
+            & (depth_values < self.max_depth)  # not too far to be reliable
+            & (nearest_around > 0)  # no holes in the neighbourhood
+            # no depth jump nearby, i.e. not on an object edge
+            & (farthest_around - nearest_around <= self.max_depth_spread_ratio * depth_values)
         )
         return np.where(trusted, depth_values, 0.0)
 
 
 def match(
-    descriptors_a: np.ndarray, descriptors_b: np.ndarray, ratio: float
+    descriptors_a: np.ndarray, descriptors_b: np.ndarray, max_distance_ratio: float
 ) -> tuple[np.ndarray, np.ndarray]:
     """Indices (indices_a, indices_b) of matched features a -> b.
 
     Ratio test: keep a match only if the best candidate is clearly closer than the second best
     (repeated patterns give two similar candidates). Then each b keeps only its closest a.
     """
-    if len(descriptors_a) < 2 or len(descriptors_b) < 2:
+    if len(descriptors_a) < 2 or len(descriptors_b) < 2:  # the ratio test needs two candidates
         return np.zeros(0, int), np.zeros(0, int)
-    candidate_pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(descriptors_a, descriptors_b, k=2)
-    good_matches = [
-        pair[0]
-        for pair in candidate_pairs
-        if len(pair) == 2 and pair[0].distance < ratio * pair[1].distance
+    # For every descriptor in a: its two closest descriptors in b (by Hamming distance).
+    two_closest = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(descriptors_a, descriptors_b, k=2)
+    # Ratio test: the best must be clearly better than the runner-up, otherwise the
+    # feature is ambiguous (e.g. one of many identical window corners) and is dropped.
+    unambiguous = [
+        closest
+        for closest, second_closest in (pair for pair in two_closest if len(pair) == 2)
+        if closest.distance < max_distance_ratio * second_closest.distance
     ]
+    # Several features of a may pick the same feature of b: keep only the closest one.
     best_match_for_b: dict[int, cv2.DMatch] = {}
-    for candidate in good_matches:
+    for candidate in unambiguous:
         current = best_match_for_b.get(candidate.trainIdx)
         if current is None or candidate.distance < current.distance:
             best_match_for_b[candidate.trainIdx] = candidate
-    indices_a = np.array([m.queryIdx for m in best_match_for_b.values()], int)
-    indices_b = np.array([m.trainIdx for m in best_match_for_b.values()], int)
+    # OpenCV's names: queryIdx indexes descriptors_a, trainIdx indexes descriptors_b
+    indices_a = np.array([kept.queryIdx for kept in best_match_for_b.values()], int)
+    indices_b = np.array([kept.trainIdx for kept in best_match_for_b.values()], int)
     return indices_a, indices_b
 
 
@@ -87,21 +101,22 @@ def solve_pnp(
     world_points: np.ndarray,
     pixels: np.ndarray,
     intrinsics: Intrinsics,
-    ransac_px: float,
+    max_reprojection_px: float,
     min_inliers: int,
     world_to_camera_guess: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """Camera pose (world -> camera) that projects the 3D world_points onto `pixels`.
 
     RANSAC: solve from many small random subsets, keep the pose that most matches agree with
-    (within ransac_px), so wrong matches are ignored; then refine on the agreeing matches
-    (Levenberg-Marquardt). A guess (e.g. constant velocity) is used as the starting pose.
-    Returns (world_to_camera or None, indices of the inliers).
+    (within max_reprojection_px), so wrong matches are ignored; then refine on the agreeing
+    matches (Levenberg-Marquardt). A guess (e.g. constant velocity) is used as the starting
+    pose. Returns (world_to_camera or None, indices of the inliers).
     """
     failure = (None, np.zeros(0, int))
-    if len(world_points) < max(min_inliers, 6):
+    if len(world_points) < max(min_inliers, 6):  # too few matches to trust any pose
         return failure
-    camera_matrix = intrinsics.matrix()
+    camera_matrix = intrinsics.matrix()  # 3x3 K
+    # OpenCV describes a pose as a rotation vector (axis * angle) plus a translation.
     guess_arguments = {}
     if world_to_camera_guess is not None:
         rotation_vector_guess = cv2.Rodrigues(world_to_camera_guess[:3, :3])[0]
@@ -110,25 +125,30 @@ def solve_pnp(
             "tvec": world_to_camera_guess[:3, 3:].copy(),
             "useExtrinsicGuess": True,
         }
-    found, rotation_vector, translation_vector, inliers = cv2.solvePnPRansac(
+    # 1. RANSAC: which matches agree on one pose (the inliers)?
+    found, rotation_vector, translation_vector, inlier_rows = cv2.solvePnPRansac(
         world_points, pixels, camera_matrix, None, iterationsCount=100,
-        reprojectionError=ransac_px, confidence=0.999, **guess_arguments,
+        reprojectionError=max_reprojection_px, confidence=0.999, **guess_arguments,
     )  # fmt: skip
-    if not found or inliers is None or len(inliers) < min_inliers:
+    if not found or inlier_rows is None or len(inlier_rows) < min_inliers:
         return failure
-    inlier_indices = inliers[:, 0]
+    inlier_indices = inlier_rows[:, 0]  # OpenCV returns an (N, 1) column
+    # 2. Refine the pose on the inliers only (minimizes their reprojection error).
     rotation_vector, translation_vector = cv2.solvePnPRefineLM(
         world_points[inlier_indices], pixels[inlier_indices], camera_matrix, None,
         rotation_vector, translation_vector,
     )  # fmt: skip
+    # back to a 4x4 matrix
     world_to_camera = np.eye(4)
     world_to_camera[:3, :3] = cv2.Rodrigues(rotation_vector)[0]
     world_to_camera[:3, 3] = translation_vector.ravel()
     return world_to_camera, inlier_indices
 
 
-def hamming(descriptors_a: np.ndarray, descriptors_b: np.ndarray) -> np.ndarray:
+def hamming_distances(descriptors_a: np.ndarray, descriptors_b: np.ndarray) -> np.ndarray:
     """(Na, Nb) table of differing bits between every pair of descriptors."""
+    # Unpack the 32 bytes into 256 bits (0/1). Two bits differ when one is 1 and the other 0;
+    # counting those for all pairs at once is two matrix products.
     bits_a = np.unpackbits(descriptors_a, axis=1).astype(np.float32)
     bits_b = np.unpackbits(descriptors_b, axis=1).astype(np.float32)
     return bits_a @ (1 - bits_b).T + (1 - bits_a) @ bits_b.T
@@ -140,8 +160,8 @@ def refine_pose_with_depth(
     features: Features,
     intrinsics: Intrinsics,
     baseline: float,
-    scale_factor: float,
-    chi2: float,
+    pyramid_scale: float,
+    huber_threshold_squared: float,
     iterations: int = 5,
 ) -> np.ndarray:
     """Pose-only refinement with the same measurement as bundle adjustment, map points fixed.
@@ -149,15 +169,19 @@ def refine_pose_with_depth(
     RANSAC's pose only uses pixel positions. Here each matched feature also contributes its
     depth, as a virtual second camera `baseline` to the right: u_R = u - fx * b / d.
     Residual per feature: predicted (u, v, u_R) minus measured, in units of its noise
-    1.2^level; Huber at sqrt(chi2). Gauss-Newton on the 6 pose numbers: a small turn w and
-    shift t applied as X_c -> X_c + w x X_c + t, i.e. dX_c = [-[X_c]x | I] (w, t).
-    Features without depth keep only their (u, v) rows.
+    pyramid_scale^level; Huber beyond sqrt(huber_threshold_squared) noise units. Gauss-Newton
+    on the 6 pose numbers: a small turn w and shift t applied as X_c -> X_c + w x X_c + t,
+    i.e. dX_c = [-[X_c]x | I] (w, t). Features without depth keep only their (u, v) rows.
     """
     focal_x, focal_y = intrinsics.fx, intrinsics.fy
     centre_x, centre_y = intrinsics.cx, intrinsics.cy
+    # A point at depth d appears focal_times_baseline / d pixels further left in the
+    # virtual right camera (its disparity).
     focal_times_baseline = focal_x * baseline
     has_depth = features.depth > 0
-    measured = np.stack(
+
+    # What was measured for each feature: (u, v) in the image and u_R in the virtual camera.
+    measured_u_v_right = np.stack(
         [
             features.pixels[:, 0],
             features.pixels[:, 1],
@@ -165,13 +189,20 @@ def refine_pose_with_depth(
         ],
         1,
     )
-    noise_variance = (scale_factor ** features.pyramid_level.astype(float)) ** 2
-    pose = world_to_camera.copy()
+    # Features found on coarser pyramid levels are located less precisely.
+    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2
+
+    world_to_camera_estimate = world_to_camera.copy()
     for _ in range(iterations):
-        camera_points = world_points @ pose[:3, :3].T + pose[:3, 3]
+        # Where the map points are in the camera with the current estimate (x, y, z: camera
+        # axes, z = depth).
+        camera_points = (
+            world_points @ world_to_camera_estimate[:3, :3].T + world_to_camera_estimate[:3, 3]
+        )
         x, y, z = camera_points.T
-        if np.any(z <= 1e-6):
+        if np.any(z <= 1e-6):  # a point behind the camera: the estimate went wrong, stop
             break
+        # Residuals: predicted (u, v, u_R) minus measured, in pixels.
         residuals = (
             np.stack(
                 [
@@ -181,9 +212,9 @@ def refine_pose_with_depth(
                 ],
                 1,
             )
-            - measured
+            - measured_u_v_right
         )
-        # d(u, v, u_R) / d camera point
+        # How (u, v, u_R) change when the camera point moves: d(u, v, u_R) / d camera point
         projection_jacobian = np.zeros((len(z), 3, 3))
         projection_jacobian[:, 0, 0] = focal_x / z
         projection_jacobian[:, 0, 2] = -focal_x * x / z**2
@@ -191,40 +222,55 @@ def refine_pose_with_depth(
         projection_jacobian[:, 1, 2] = -focal_y * y / z**2
         projection_jacobian[:, 2, 0] = focal_x / z
         projection_jacobian[:, 2, 2] = -(focal_x * x - focal_times_baseline) / z**2
+        # features without depth have no u_R measurement: zero that row
         residuals[~has_depth, 2], projection_jacobian[~has_depth, 2] = 0.0, 0.0
-        # d camera point / d (turn, shift)
+        # How the camera point moves for a small turn (first 3) and shift (last 3) of the
+        # camera: d camera point / d (turn, shift) = [-[X_c]x | I]
         motion_jacobian = np.zeros((len(z), 3, 6))
         motion_jacobian[:, 0, 1], motion_jacobian[:, 0, 2], motion_jacobian[:, 1, 0] = z, -y, -z
         motion_jacobian[:, 1, 2], motion_jacobian[:, 2, 0], motion_jacobian[:, 2, 1] = x, y, -x
         motion_jacobian[:, :, 3:] = np.eye(3)
-        jacobian = projection_jacobian @ motion_jacobian
-        squared_error = (residuals**2).sum(1) / noise_variance
+        jacobian = projection_jacobian @ motion_jacobian  # d residual / d (turn, shift)
+
+        # Weights: 1 / noise variance, reduced for large errors (Huber) so that a few wrong
+        # matches can't pull the pose.
+        squared_error = (residuals**2).sum(1) / noise_variance  # in noise units
         huber_weights = (
-            np.where(squared_error <= chi2, 1.0, np.sqrt(chi2 / np.maximum(squared_error, 1e-12)))
+            np.where(
+                squared_error <= huber_threshold_squared,
+                1.0,
+                np.sqrt(huber_threshold_squared / np.maximum(squared_error, 1e-12)),
+            )
             / noise_variance
         )
+        # Gauss-Newton: solve the weighted 6x6 normal equations for the update.
         hessian = np.einsum("n,nij,nik->jk", huber_weights, jacobian, jacobian)
         gradient = np.einsum("n,nij,ni->j", huber_weights, jacobian, residuals)
-        step = -np.linalg.solve(hessian + 1e-9 * np.eye(6), gradient)
-        step_rotation = cv2.Rodrigues(step[:3])[0]
-        pose = np.vstack(
+        pose_update = -np.linalg.solve(hessian + 1e-9 * np.eye(6), gradient)  # (turn, shift)
+        # Apply it: rotate the camera by the small turn, then shift it.
+        update_rotation = cv2.Rodrigues(pose_update[:3])[0]
+        world_to_camera_estimate = np.vstack(
             [
                 np.hstack(
                     [
-                        step_rotation @ pose[:3, :3],
-                        (step_rotation @ pose[:3, 3] + step[3:])[:, None],
+                        update_rotation @ world_to_camera_estimate[:3, :3],
+                        (update_rotation @ world_to_camera_estimate[:3, 3] + pose_update[3:])[
+                            :, None
+                        ],
                     ]
                 ),
-                pose[3],
+                world_to_camera_estimate[3],
             ]
         )
-        if np.linalg.norm(step) < 1e-9:
+        if np.linalg.norm(pose_update) < 1e-9:  # converged
             break
-    return pose
+    return world_to_camera_estimate
 
 
 def pose_change(pose_a: np.ndarray, pose_b: np.ndarray) -> tuple[float, float]:
     """Distance (m) and rotation angle (deg) between two camera -> world poses."""
-    relative = np.linalg.inv(pose_a) @ pose_b
-    cos_angle = np.clip((np.trace(relative[:3, :3]) - 1) / 2, -1, 1)
-    return float(np.linalg.norm(relative[:3, 3])), float(np.degrees(np.arccos(cos_angle)))
+    a_to_b = np.linalg.inv(pose_a) @ pose_b  # pose b seen from camera a
+    # The rotation angle from the trace of the rotation matrix: trace = 1 + 2 cos(angle).
+    # Clipped because rounding can push the value just outside [-1, 1].
+    cos_angle = np.clip((np.trace(a_to_b[:3, :3]) - 1) / 2, -1, 1)
+    return float(np.linalg.norm(a_to_b[:3, 3])), float(np.degrees(np.arccos(cos_angle)))
