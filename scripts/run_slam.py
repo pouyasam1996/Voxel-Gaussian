@@ -14,6 +14,17 @@ scripts/run_gaussians.py). Compare with step 1 (scripts/run_odometry.py) on the 
 Cross-check with evo:  evo_ape tum gt.txt slam.txt -a
 """
 
+import os
+
+# One OpenMP thread, so that runs repeat exactly. OpenMP is the library Open3D uses to split
+# its work over CPU cores; with several threads, each sums its own share of the pixels and the
+# shares are added in whatever order the threads finish. Floating-point sums depend slightly on
+# that order, so the dense alignment differed by ~1e-9 between runs, and tracking amplified it
+# into a different trajectory (ATE 1.08 vs 1.12 cm, same seed). One thread was no slower on
+# these image sizes. Must be set before Open3D (or torch) loads: OpenMP reads it once at start.
+# setdefault: an OMP_NUM_THREADS already set in the shell still wins.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import math
 import time
 from collections import Counter
