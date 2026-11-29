@@ -31,14 +31,22 @@ class Mapper:
     """Voxel map of the settled keyframes: fuses them, re-fuses moved ones, aligns new ones."""
 
     def __init__(self, intrinsics: Intrinsics, tsdf: TSDFConfig, config: MapConfig, device):
+        # min_weight: a voxel counts as surface only once enough frames have seen it.
         self.intrinsics, self.config, self.min_weight = intrinsics, config, tsdf.min_weight
         self.volume = TSDFVolume(tsdf.voxel, tsdf.block, tsdf.trunc_voxels, tsdf.depth_max, device)
-        self.fused_pose: dict[int, np.ndarray] = {}  # keyframe id -> pose it was fused with
-        self.blocks: dict[int, np.ndarray] = {}  # keyframe id -> block codes it touched
-        self.block_index: dict[int, list[int]] = {}  # block code -> keyframes that touched it
+        # keyframe id -> pose it was fused with. Removing a keyframe from the volume needs
+        # exactly that pose, so it is kept even after bundle adjustment moves the keyframe.
+        self.pose_when_fused: dict[int, np.ndarray] = {}
+        # Which voxel blocks each keyframe touched, and the reverse lookup. Filled when a
+        # keyframe is first fused (not updated on a re-fuse); for the future revisit search.
+        self.blocks_by_keyframe: dict[int, np.ndarray] = {}  # keyframe id -> block codes
+        self.keyframes_by_block: dict[int, list[int]] = {}  # block code -> keyframe ids
+        # Counters for results.yaml: keyframes fused, re-fused after moving, time per fusion,
+        # and what happened to each map alignment.
         self.stats = {"fused": 0, "refused": 0, "fuse_ms": [], "icp": dict.fromkeys(
             ["tried", "accepted", "low_overlap", "too_large"], 0
         )}  # fmt: skip
+        # For accepted alignments only: how far ICP moved the keyframe, and how well it fit.
         self.icp_correction_cm: list[float] = []
         self.icp_rms_mm: list[float] = []
 
@@ -49,7 +57,7 @@ class Mapper:
     ) -> np.ndarray:
         """Fuse keyframe's RGB-D into the volume at a pose (or remove it); returns its blocks."""
         start_time = time.perf_counter()
-        color = keyframe.color.astype(np.float32) / 255.0
+        color = keyframe.color.astype(np.float32) / 255.0  # the volume stores colour in [0, 1]
         block_codes = self.volume.integrate(
             keyframe.depth, color, camera_to_world, self.intrinsics, remove=remove
         )
@@ -59,27 +67,38 @@ class Mapper:
     def update(self, slam_map: Map, newest_keyframe_id: int) -> None:
         """After each keyframe: re-fuse settled keyframes that moved, fuse newly settled ones."""
         config = self.config
-        for keyframe_id, fused_with in list(self.fused_pose.items()):
+
+        # 1. Keyframes already in the map that bundle adjustment has moved since (e.g. after
+        # a revisit): take them out with the old pose, put them back with the new one. Small
+        # moves are ignored; re-fusing costs two integrations.
+        for keyframe_id, pose_when_fused in list(self.pose_when_fused.items()):
             keyframe = slam_map.keyframes[keyframe_id]
-            distance, angle = pose_change(fused_with, keyframe.camera_to_world)
+            distance, angle = pose_change(pose_when_fused, keyframe.camera_to_world)
             if distance > config.refuse_translation or angle > config.refuse_rotation_deg:
-                self._fuse(keyframe, fused_with, remove=True)
+                self._fuse(keyframe, pose_when_fused, remove=True)
                 self._fuse(keyframe, keyframe.camera_to_world)
-                self.fused_pose[keyframe_id] = keyframe.camera_to_world.copy()
+                self.pose_when_fused[keyframe_id] = keyframe.camera_to_world.copy()
                 self.stats["refused"] += 1
+
+        # 2. Keyframes that have just settled: at least `settle_after` newer keyframes exist,
+        # so they have left the bundle adjustment window. Ids are positions in the list, so
+        # the settled ones are the first `settled_count`.
         settled_count = max(0, newest_keyframe_id - config.settle_after + 1)
         for keyframe in slam_map.keyframes[:settled_count]:
-            if keyframe.id in self.fused_pose:
+            if keyframe.id in self.pose_when_fused:  # already in the map
                 continue
             block_codes = self._fuse(keyframe, keyframe.camera_to_world)
-            self.fused_pose[keyframe.id] = keyframe.camera_to_world.copy()
-            self.blocks[keyframe.id] = block_codes
+            # Copy: bundle adjustment replaces keyframe.camera_to_world later, and step 1
+            # compares against the pose used here.
+            self.pose_when_fused[keyframe.id] = keyframe.camera_to_world.copy()
+            self.blocks_by_keyframe[keyframe.id] = block_codes
             for block_code in block_codes.tolist():
-                self.block_index.setdefault(block_code, []).append(keyframe.id)
+                self.keyframes_by_block.setdefault(block_code, []).append(keyframe.id)
             self.stats["fused"] += 1
 
     def finish(self, slam_map: Map) -> None:
         """End of the run: everything has settled."""
+        # Pretend `settle_after` more keyframes came, so every keyframe counts as settled.
         self.update(slam_map, len(slam_map.keyframes) + self.config.settle_after)
 
     # ------------------------------------------------------------------ alignment
@@ -87,9 +106,12 @@ class Mapper:
     def scan(self, keyframe: Keyframe) -> np.ndarray:
         """About `icp_points` depth points of the keyframe, evenly spread, camera frame."""
         depth = keyframe.depth
-        valid = (depth > 0) & (depth < self.volume.depth_max)
-        pixel_indices = np.flatnonzero(valid.ravel())
+        # Pixels with a depth reading (0 = none) inside the range the volume fuses.
+        has_usable_depth = (depth > 0) & (depth < self.volume.depth_max)
+        pixel_indices = np.flatnonzero(has_usable_depth.ravel())
+        # Keep every n-th of them, n chosen to leave at least `icp_points`: spread over the image.
         pixel_indices = pixel_indices[:: max(1, len(pixel_indices) // self.config.icp_points)]
+        # Flat index -> (row, column), then pixel + depth -> 3D point in the camera frame.
         rows, columns = np.divmod(pixel_indices, depth.shape[1])
         return self.intrinsics.backproject(
             columns.astype(float), rows.astype(float), depth.ravel()[pixel_indices]
@@ -100,17 +122,24 @@ class Mapper:
         surface and the correction is small (drift-sized); then it becomes a link in bundle
         adjustment."""
         config = self.config
-        if len(self.volume.codes) == 0:
+        if len(self.volume.codes) == 0:  # nothing fused yet (the first `settle_after` keyframes)
             return None
         icp_counts = self.stats["icp"]
         icp_counts["tried"] += 1
+        # ICP of the keyframe's depth points against the fused surface, starting at its
+        # current pose.
         alignment = align(
             self.volume, self.scan(keyframe), keyframe.camera_to_world,
             config.icp_iters, config.icp_huber, self.min_weight,
         )  # fmt: skip
+        # Rejected when too little of the scan lands on mapped surface: the keyframe mostly
+        # sees new parts of the scene, so the alignment would rest on a few points.
+        # (align returns None when fewer than 50 points land on the surface.)
         if alignment is None or alignment["overlap"] < config.icp_min_overlap:
             icp_counts["low_overlap"] += 1
             return None
+        # Rejected when ICP moved the keyframe further than drift could explain: more
+        # likely a wrong alignment than a real correction.
         distance, angle = pose_change(keyframe.camera_to_world, alignment["camera_to_world"])
         if distance > config.icp_max_correction or angle > config.icp_max_correction_deg:
             icp_counts["too_large"] += 1
@@ -118,5 +147,6 @@ class Mapper:
         icp_counts["accepted"] += 1
         self.icp_correction_cm.append(distance * 100)
         self.icp_rms_mm.append(alignment["rms"] * 1000)
+        # Typical error of one alignment: local BA scales the information matrix with it.
         alignment["sigma"] = config.icp_link_sigma
         return alignment
