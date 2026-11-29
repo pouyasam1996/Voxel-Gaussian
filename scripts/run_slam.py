@@ -171,6 +171,33 @@ if slam_config.ba.enabled and slam_config.reuse.enabled:  # coming back to mappe
         if reuse_stats["correction_cm"]
         else 0.0,
     }
+if tracker.revisit is not None:  # revisit search through the voxel map (slam.revisit)
+    revisit_stats = tracker.revisit.stats
+    result["revisit"] = {
+        # how far keyframes got: had candidates -> passed the geometric check -> confirmed
+        "checked": revisit_stats.checked,
+        "candidates": revisit_stats.candidates,
+        "passed": revisit_stats.passed,
+        "confirmed": revisit_stats.confirmed,
+        # why candidates or keyframes were turned down
+        "few_matches": revisit_stats.few_matches,
+        "too_large": revisit_stats.too_large,
+        "disagree": revisit_stats.disagree,
+        # what a confirmed revisit did
+        "linked_keyframes": revisit_stats.linked,
+        "linked_points": revisit_stats.points,
+        "merged_points": revisit_stats.merged,
+        "cut_links": revisit_stats.cut_links,
+        "correction_cm_median": float(np.median(revisit_stats.correction_cm))
+        if revisit_stats.correction_cm
+        else 0.0,
+        # each confirmed revisit: keyframe, frame index and correction (cm)
+        "events": [
+            {key: float(value) if isinstance(value, float) else int(value)
+             for key, value in event.items()}
+            for event in revisit_stats.events
+        ],
+    }  # fmt: skip
 if bundle_adjustment_runs:  # averages over all bundle adjustment runs
     result["ba"] = {
         "ms_median": float(np.median([run["ms"] for run in bundle_adjustment_runs])),
@@ -276,6 +303,8 @@ if bundle_adjustment_runs:
     print("bundle adjustment:", result["ba"])
 if "reuse" in result:
     print("map reuse:", result["reuse"])
+if "revisit" in result:
+    print("revisits:", {key: value for key, value in result["revisit"].items() if key != "events"})
 if "map" in result:
     print(
         "voxel map:",

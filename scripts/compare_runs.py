@@ -17,6 +17,15 @@ from pathlib import Path
 import yaml
 
 
+def revisit_count(result: dict):
+    """Accepted returns to mapped areas: old map reuse, or confirmed revisits (slam.revisit)."""
+    if "revisit" in result:
+        return result["revisit"]["confirmed"]
+    if "reuse" in result:
+        return result["reuse"]["accepted"]
+    return None
+
+
 def load_run(folder: Path) -> dict:
     """{name, dataset, seed, result} of one run folder."""
     with open(folder / "config.yaml") as config_file:
@@ -55,6 +64,7 @@ columns = [
     ("lost", "lost"),
     ("ms/frame", "ms_per_frame_all"),
     ("p95_ms", "frame_ms_p95_all"),
+    ("revisits", None),  # reuse accepted, or revisits confirmed (see revisit_count)
 ]
 name_width = max(len(run["name"]) for run in runs) + 2
 dataset_width = max(len(run["dataset"]) for run in runs) + 2
@@ -65,7 +75,10 @@ print(
 for run in runs:
     print(
         f"{run['name']:<{name_width}}{run['dataset']:<{dataset_width}}{cell(run['seed'], 6)}"
-        + "".join(cell(run["result"].get(key), 11) for _, key in columns)
+        + "".join(
+            cell(run["result"].get(key) if key else revisit_count(run["result"]), 11)
+            for _, key in columns
+        )
     )
 
 # --- Table 2: share of each stage in its parent stage, one column per run

@@ -301,6 +301,21 @@ class ReuseConfig:
 
 
 @dataclass
+class RevisitConfig:  # slam/revisit.py; replaces ReuseConfig when on (only one may be on)
+    enabled: bool
+    skip_recent: int
+    min_overlap: float
+    grow_blocks: int
+    max_candidates: int
+    min_inliers: int
+    max_correction: float
+    max_correction_deg: float
+    confirm: int
+    agree: float
+    agree_deg: float
+
+
+@dataclass
 class MapConfig:
     enabled: bool
     settle_after: int
@@ -329,6 +344,7 @@ class SlamConfig:
     tracker: TrackerConfig
     ba: LocalBAConfig
     reuse: ReuseConfig
+    revisit: RevisitConfig
     map: MapConfig
 
 

@@ -59,6 +59,18 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     min_inliers: 30        # geometric check: pose from the old points needs this many inliers
     max_correction: 0.2    # reject if snapping onto the old map moves the keyframe more, m
     max_correction_deg: 5.0  # ... or turns it more, degrees
+  revisit:                 # coming back to mapped areas, found through the voxel map's blocks
+    enabled: false         # slam/revisit.py; needs ba + map on and reuse off (one or the other)
+    skip_recent: 20        # keyframes this recent are ordinary neighbours, not revisits
+    min_overlap: 0.3       # candidate: an old keyframe touched this share of our blocks
+    grow_blocks: 1         # ... or a block this many blocks (40 cm each) away: allows for drift
+    max_candidates: 3      # check at most this many candidates, most overlap first
+    min_inliers: 30        # geometric check: pose from the old points needs this many inliers
+    max_correction: 0.2    # reject if the old map would move the keyframe more, m
+    max_correction_deg: 5.0  # ... or turn it more, degrees
+    confirm: 3             # keyframes in a row that must agree before a revisit counts
+    agree: 0.03            # two corrections agree within this distance, m
+    agree_deg: 1.5         # ... and this angle, degrees
   map:                     # voxel map built while tracking (TSDF settings: tsdf section below)
     enabled: true
     settle_after: 10       # fuse a keyframe once this many newer ones exist (left BA's window)

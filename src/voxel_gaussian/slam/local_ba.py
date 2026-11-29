@@ -143,10 +143,13 @@ class LocalBA:
         keyframe: Keyframe,
         include: list[int] = (),
         map_links: dict | None = None,
+        hold_fixed: list[int] = (),
     ) -> dict:
         """Optimize keyframe, the old keyframes in `include` (revisited areas) and keyframe's
         most covisible neighbours, up to `window` keyframes in total. `map_links`: keyframe id ->
-        alignment to the voxel map (a pull towards that pose, stiff where the surface pins it)."""
+        alignment to the voxel map (a pull towards that pose, stiff where the surface pins it).
+        `hold_fixed`: old keyframes a revisit tied this keyframe to (slam/revisit.py); they are
+        anchors, never moved, and take no window slot, so the recent part is pulled onto them."""
         start_time = time.perf_counter()
         config, timer = self.config, self.timer
 
@@ -158,7 +161,7 @@ class LocalBA:
             for neighbour_id, shared_points in slam_map.covisible(keyframe):
                 if len(window) >= config.window or shared_points < config.min_shared_points:
                     break
-                if neighbour_id not in window:
+                if neighbour_id not in window and neighbour_id not in hold_fixed:
                     window.append(neighbour_id)
 
             # 2. The points: every map point seen by a keyframe of the window (-1 = no point).
@@ -181,6 +184,8 @@ class LocalBA:
             # anchors: the keyframes outside the window sharing the most points (capped for speed)
             most_shared = sorted(shared_count, key=lambda keyframe_id: -shared_count[keyframe_id])
             fixed = sorted(most_shared[: config.max_fixed_keyframes])
+            # the old keyframes of a revisit are anchors too (not counted in the cap)
+            fixed = sorted(set(fixed) | set(hold_fixed))
             # Keyframe 0 defines the world frame, so it never moves. With no outside anchor, fix
             # the oldest keyframe of the window instead, otherwise the window could slide freely.
             if 0 in window or not fixed:  # anchor: keyframe 0, or else the oldest in the window

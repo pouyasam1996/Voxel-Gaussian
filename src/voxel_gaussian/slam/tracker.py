@@ -104,6 +104,21 @@ class Tracker:
             if config.map.enabled and tsdf
             else None
         )
+        # Revisit search through the voxel map (slam/revisit.py). It replaces the pose-based
+        # map reuse (_revisit below): both merge points and move poses for the same drift, so
+        # only one may run, and the comparison between them stays clean.
+        self.revisit = None
+        if config.revisit.enabled:
+            if config.reuse.enabled:
+                raise ValueError("slam.revisit and slam.reuse can't both be on: pick one")
+            if self.bundle_adjustment is None or self.mapper is None:
+                raise ValueError("slam.revisit needs slam.ba and slam.map switched on")
+            from voxel_gaussian.slam.revisit import Revisit
+
+            self.revisit = Revisit(
+                intrinsics, config.revisit, config.orb, config.map.settle_after,
+                config.ba.min_shared_points, self.rng,
+            )  # fmt: skip
 
         # --- Tracking state, updated by every frame
         self.frames: list[FrameRecord] = []  # result of every frame so far, in order
@@ -525,6 +540,14 @@ class Tracker:
                     rotation @ camera_point + translation, keyframe, int(feature_index)
                 )
 
+        # 4b. revisit search (slam.revisit): ties this keyframe to old ones seeing the same
+        # blocks, moves the not-yet-fused keyframes onto the old map; those old keyframes are
+        # then held fixed in bundle adjustment. After step 4, so its own points can be merged.
+        hold_fixed, moved_by_revisit = [], []
+        if self.revisit is not None:
+            with timer("keyframe.revisit"):
+                hold_fixed, moved_by_revisit = self.revisit(self.map, self.mapper, keyframe)
+
         # 5. align to the settled voxel map: a pull towards where the surface says keyframe is
         # (only useful with bundle adjustment, which is what applies that pull)
         map_links = {}
@@ -548,9 +571,15 @@ class Tracker:
         moved_by_ba = []
         if self.bundle_adjustment is not None and len(self.map.keyframes) > 1:
             with timer("keyframe.ba"):
-                ba_stats = self.bundle_adjustment.optimize(self.map, keyframe, revisited, map_links)
+                ba_stats = self.bundle_adjustment.optimize(
+                    self.map, keyframe, revisited, map_links, hold_fixed
+                )
             self.bundle_adjustment_stats.append(ba_stats)
             moved_by_ba = ba_stats.get("moved", [])
+        # The revisit moves only keyframes not yet fused, so the mapper should find none of
+        # them in the map; passing them anyway keeps "check only what moved" safe if it ever
+        # does move a fused one.
+        moved_by_ba = sorted(set(moved_by_ba) | set(moved_by_revisit))
         # 6. fuse keyframes that have settled; re-fuse fused ones that bundle adjustment moved
         if self.mapper is not None:
             with timer("keyframe.mapper"):
