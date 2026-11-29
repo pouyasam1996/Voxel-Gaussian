@@ -190,6 +190,24 @@ if slam_config.share.enabled:
         "duplicate": duplicate_kinds.count("duplicate"),
         "drift_copy": duplicate_kinds.count("drift_copy"),
     }
+if slam_config.share.enabled and slam_config.share.matcher == "icp":
+    # the drift correction used for old points, per keyframe, by where it came from:
+    # voxel (the voxel-map alignment), features (confident old matches), none
+    drift_by_source = {}
+    for source in ("voxel", "features", "none"):
+        entries = [entry for entry in tracker.share_drift if entry["source"] == source]
+        drift_by_source[source] = {
+            "keyframes": len(entries),
+            "drift_cm_median": float(np.median([entry["drift_cm"] for entry in entries]))
+            if entries
+            else 0.0,
+            "drift_deg_median": float(np.median([entry["drift_deg"] for entry in entries]))
+            if entries
+            else 0.0,
+        }
+    result["share"]["drift"] = drift_by_source
+if slam_config.tracker.track_by_projection:  # M3: attempt 1 by position against the local map
+    result["projection"] = dict(tracker.projection_stats)
 if slam_config.share.truth_check and tracker.tie_records:
     # Judge every recorded sighting with the TRUE poses: lift the new feature and the point's
     # first feature to 3D with their keyframes' true poses and their measured depth. The same
@@ -373,6 +391,8 @@ if "reuse" in result:
     print("map reuse:", result["reuse"])
 if "share" in result:
     print("share:", result["share"])
+if "projection" in result:
+    print("tracking by projection:", result["projection"])
 if "share_truth" in result:
     print("share truth check (share of ties over 5 cm / 10 cm off, true poses):")
     for group, values in result["share_truth"].items():

@@ -35,6 +35,7 @@ import numpy as np
 
 from voxel_gaussian.common.camera import Intrinsics
 from voxel_gaussian.common.config import SlamConfig, TSDFConfig
+from voxel_gaussian.slam import association
 from voxel_gaussian.slam.dense_odometry import DenseOdometry
 from voxel_gaussian.slam.features import (
     OrbExtractor,
@@ -115,8 +116,8 @@ class Tracker:
         # only one may run, and the comparison between them stays clean.
         # Sharing points by position (_share_by_position) replaces both the old reuse and the
         # descriptor-first sharing with neighbours (_fuse_points): one way to find points.
-        if config.share.matcher not in ("descriptor", "combined"):
-            raise ValueError("slam.share.matcher must be descriptor or combined")
+        if config.share.matcher not in ("descriptor", "combined", "icp"):
+            raise ValueError("slam.share.matcher must be descriptor, combined or icp")
         if config.share.enabled:
             if config.reuse.enabled or config.revisit.enabled:
                 raise ValueError("slam.share replaces slam.reuse and slam.revisit: switch them off")
@@ -140,6 +141,14 @@ class Tracker:
         # share.truth_check: every new sighting with what run_slam needs to judge it against
         # the true poses (see _record_tie)
         self.tie_records: list[dict] = []
+        # icp share matcher: per keyframe, the drift correction used for old points
+        self.share_drift: list[dict] = []
+        for key in ("drift_from_voxel", "drift_from_features", "drift_from_none", "icp_rounds"):
+            self.share_stats[key] = 0
+        # tracker.track_by_projection: how per-frame tracking by position went
+        self.projection_stats = dict.fromkeys(
+            ["tried", "ok", "few_points", "few_matches", "few_inliers", "jump"], 0
+        )
         self.revisit = None
         if config.revisit.enabled:
             if config.reuse.enabled:
@@ -212,10 +221,18 @@ class Tracker:
         previous_pose = self._pose(frame_index - 1)
         predicted_pose = previous_pose @ self.previous_to_current_motion
 
-        # --- Attempt 1: match ORB features with the current keyframe's map points (PnP).
-        camera_to_world, matched_points, inliers = self._track_pnp(
-            self.current_keyframe, features, predicted_pose
-        )
+        # --- Attempt 1: match ORB features with the current keyframe's map points (PnP),
+        # or (tracker.track_by_projection) with the local map by position, PnP as its backup.
+        camera_to_world = None
+        if self.tracker_config.track_by_projection:
+            with self.timer("frame.projection"):
+                camera_to_world, matched_points, inliers = self._track_projection(
+                    features, depth, predicted_pose
+                )
+        if camera_to_world is None:
+            camera_to_world, matched_points, inliers = self._track_pnp(
+                self.current_keyframe, features, predicted_pose
+            )
         status = TrackingStatus.PNP
 
         # --- Attempt 2: dense alignment of the whole image with the current keyframe.
@@ -530,6 +547,21 @@ class Tracker:
         # Without bundle adjustment nothing reconciles old points with new keyframe poses, so
         # sharing points would mix two slightly different versions of the world: each keyframe
         # then keeps only its own points (steps 1-3 need bundle adjustment).
+        # The icp share matcher takes its drift estimate for old points from the voxel-map
+        # alignment, so that runs first here. It only needs the keyframe's pose, which sharing
+        # doesn't change, and the same result is the bundle adjustment link in step 5.
+        aligns_to_map = (
+            self.mapper is not None
+            and self.bundle_adjustment is not None
+            and self.config.map.icp_links
+        )
+        align_first = (
+            aligns_to_map and self.config.share.enabled and self.config.share.matcher == "icp"
+        )
+        early_map_link = None
+        if align_first:
+            with timer("keyframe.voxel_alignment"):
+                early_map_link = self.mapper.align(keyframe)
         revisited = []
         if self.bundle_adjustment is not None:
             with timer("keyframe.point_sharing"):
@@ -553,7 +585,7 @@ class Tracker:
                 # keyframes: the previous one, then those sharing most points with it, up to the
                 # bundle adjustment window
                 if self.config.share.enabled:
-                    self._share_by_position(keyframe)
+                    self._share_by_position(keyframe, early_map_link)
                 elif previous is not None:
                     neighbours = [previous.id] + [
                         neighbour_id
@@ -597,8 +629,11 @@ class Tracker:
             and self.bundle_adjustment is not None
             and self.config.map.icp_links
         ):
-            with timer("keyframe.voxel_alignment"):
-                map_link = self.mapper.align(keyframe)
+            if align_first:  # already done before sharing
+                map_link = early_map_link
+            else:
+                with timer("keyframe.voxel_alignment"):
+                    map_link = self.mapper.align(keyframe)
             if map_link is not None:
                 map_links[keyframe.id] = map_link
 
@@ -639,7 +674,7 @@ class Tracker:
                     self.timer.sync()
             self.finish_ms = (time.perf_counter() - start_time) * 1000
 
-    def _share_by_position(self, keyframe: Keyframe) -> None:
+    def _share_by_position(self, keyframe: Keyframe, voxel_link: dict | None = None) -> None:
         """Attach keyframe's free features to the map points already in view (recent or old).
 
         We know roughly where the camera is, so we know where each existing point must appear
@@ -659,6 +694,9 @@ class Tracker:
              kept. Recent points are left to bundle adjustment's outlier check.
         """
         config, stats, intrinsics = self.config.share, self.share_stats, self.intrinsics
+        if config.matcher == "icp":  # its own flow: correction for drift, then rounds
+            self._share_icp(keyframe, voxel_link)
+            return
         free_features = np.flatnonzero(keyframe.point_ids < 0)
         point_ids = np.array(
             [point_id for point_id, point in self.map.points.items()
@@ -767,6 +805,345 @@ class Tracker:
                 "source": source, "pixel_distance": pixel_distance, "tie": tie,
             }
         )  # fmt: skip
+
+    # ------------------------------------------------------------------ match by position
+
+    def _visible_with_descriptors(self, point_ids, positions, camera_centre):
+        """Which points some camera saw from within share.max_angle_deg of `camera_centre`'s
+        direction, and for those, the descriptor from the camera with the closest angle
+        (ORB descriptors change with the viewpoint). Returns (mask, descriptors of the
+        visible points). All sightings at once, as array operations."""
+        sighting_point, sighting_keyframe, sighting_feature = [], [], []
+        for point_index, point_id in enumerate(point_ids.tolist()):
+            for keyframe_id, feature_index in self.map.points[point_id].sightings.items():
+                sighting_point.append(point_index)
+                sighting_keyframe.append(keyframe_id)
+                sighting_feature.append(feature_index)
+        if not sighting_point:
+            return np.zeros(len(point_ids), bool), np.zeros((0, 32), np.uint8)
+        sighting_point = np.array(sighting_point)
+        sighting_keyframe = np.array(sighting_keyframe)
+        sighting_feature = np.array(sighting_feature)
+        camera_centres = np.array([other.camera_to_world[:3, 3] for other in self.map.keyframes])
+        to_us = camera_centre - positions
+        to_us /= np.maximum(np.linalg.norm(to_us, axis=1, keepdims=True), 1e-9)
+        to_other = camera_centres[sighting_keyframe] - positions[sighting_point]
+        cos_angle = (to_us[sighting_point] * to_other).sum(1) / np.maximum(
+            np.linalg.norm(to_other, axis=1), 1e-9
+        )
+        # per point, the sighting with the largest cosine: sort by point, then cosine
+        order = np.lexsort((-cos_angle, sighting_point))
+        first = order[np.r_[True, sighting_point[order][1:] != sighting_point[order][:-1]]]
+        best_cos = np.full(len(point_ids), -2.0)
+        best_cos[sighting_point[first]] = cos_angle[first]
+        best_sighting = np.zeros(len(point_ids), int)
+        best_sighting[sighting_point[first]] = first
+        visible = best_cos >= np.cos(np.radians(self.config.share.max_angle_deg))
+        chosen = best_sighting[visible]
+        descriptors = np.array(
+            [
+                self.map.keyframes[keyframe_id].features.descriptors[feature_index]
+                for keyframe_id, feature_index in zip(
+                    sighting_keyframe[chosen], sighting_feature[chosen], strict=True
+                )
+            ],
+            np.uint8,
+        ).reshape(-1, 32)
+        return visible, descriptors
+
+    def _associate(
+        self, point_ids, positions, descriptors, pixels, point_depth, features, feature_pool,
+        depth_image, window, require_depth,
+    ):  # fmt: skip
+        """Match points (already projected: pixels, depth) to the features in feature_pool.
+
+        Kept: points in front of the camera and inside the image; whose measured depth at
+        their pixel agrees with theirs within share.depth_agree (where there is none: kept
+        only if not require_depth); then pairs within `window` px whose descriptors differ by
+        at most share.max_hamming bits, scored bits + bits_per_px * pixels, mutual best, near
+        ties between two different corners dropped (association.choose_pairs).
+        Returns (pairs [(feature index, point id)], pixel distance and descriptor bits per
+        pair, duplicate point-id pairs, counts)."""
+        config, intrinsics = self.config.share, self.intrinsics
+        inside = (
+            (point_depth > 0.1)
+            & (pixels[:, 0] >= 0) & (pixels[:, 0] < intrinsics.width - 0.5)
+            & (pixels[:, 1] >= 0) & (pixels[:, 1] < intrinsics.height - 0.5)
+        )  # fmt: skip
+        rows = np.clip(np.round(pixels[:, 1]).astype(int), 0, intrinsics.height - 1)
+        columns = np.clip(np.round(pixels[:, 0]).astype(int), 0, intrinsics.width - 1)
+        measured = depth_image[rows, columns]
+        agrees = np.abs(measured - point_depth) <= config.depth_agree * point_depth
+        depth_ok = np.where(measured > 0, agrees, not require_depth)
+        usable = np.flatnonzero(inside & depth_ok)
+        counts = {"in_view": int(inside.sum()), "depth_rejected": int((inside & ~depth_ok).sum())}
+        pair_point, pair_feature, distance = association.window_pairs(
+            pixels[usable], features.pixels[feature_pool], window
+        )
+        pair_point = usable[pair_point]
+        bits = association.pair_bits(
+            descriptors[pair_point], features.descriptors[feature_pool[pair_feature]]
+        )
+        look_alike = bits <= config.max_hamming
+        counts["pairs_in_window"] = len(bits)
+        counts["pairs_look_alike"] = int(look_alike.sum())
+        pair_point, pair_feature = pair_point[look_alike], pair_feature[look_alike]
+        distance, bits = distance[look_alike], bits[look_alike]
+        score = bits + config.bits_per_px * distance
+        kept, duplicate_indices, choice_counts = association.choose_pairs(
+            pair_point, pair_feature, score, positions,
+            config.tie_margin, config.duplicate_distance,
+        )  # fmt: skip
+        counts.update(choice_counts)
+        pairs = [(int(feature_pool[pair_feature[k]]), int(point_ids[pair_point[k]])) for k in kept]
+        duplicates = [(int(point_ids[a]), int(point_ids[b])) for a, b in duplicate_indices]
+        return pairs, distance[kept], bits[kept], duplicates, counts
+
+    def _pose_from_matches(
+        self, world_to_camera, pairs, features, keyframe=None, use_voxel_map=False
+    ):  # fmt: skip
+        """Pose (world -> camera) re-solved from matched points (refine_pose_with_depth), or
+        with the voxel-map surface as well (association.joint_refine, share.joint_voxel),
+        plus which pairs agree with it (error within ba.chi2)."""
+        ba_config, scale = self.config.ba, self.config.orb.scale_factor
+        feature_indices = np.array([feature_index for feature_index, _ in pairs])
+        world_points = np.array([self.map.points[point_id].position for _, point_id in pairs])
+        matched = features.subset(feature_indices)
+        if use_voxel_map and len(self.mapper.volume.codes) > 0:
+            pose = association.joint_refine(
+                world_to_camera, world_points, matched, self.intrinsics,
+                ba_config.baseline, scale, ba_config.chi2,
+                self.mapper.volume, self.mapper.scan(keyframe), self.mapper.min_weight,
+                self.config.share.surface_sigma, self.config.map.icp_huber,
+            )  # fmt: skip
+        else:
+            pose, _ = refine_pose_with_depth(
+                world_to_camera, world_points, matched, self.intrinsics,
+                ba_config.baseline, scale, ba_config.chi2,
+            )  # fmt: skip
+        _, _, squared_error, behind = stereo_residuals(
+            pose, world_points, matched, self.intrinsics, ba_config.baseline, scale
+        )
+        return pose, ~behind & (squared_error <= ba_config.chi2)
+
+    def _share_icp(self, keyframe: Keyframe, voxel_link: dict | None) -> None:
+        """share.matcher = icp: old points get a drift correction first, then match -> correct
+        -> match again in a small window (feature-aware ICP).
+
+        Recent points (seen by a keyframe in the last old_after) carry no drift: they are
+        projected with the keyframe's pose. Old points carry the drift built up since they
+        were made: they are projected with a corrected pose,
+          - start: the voxel-map alignment of this keyframe if it was accepted (it measures
+            exactly that drift, against the settled map), else a pose solved from confident
+            old matches in the wide window (search_px; at most confident_bits apart, mutual,
+            not tied), else no correction;
+          - each round: match all points in window_px, re-solve the old-point pose from the
+            old matches (joint_voxel: together with the voxel-map surface), repeat while it
+            still moves (at most `rounds`).
+        Old matches are finally kept only if they agree with that pose and at least
+        min_old_points do (the guard). Each keyframe's drift estimate is recorded.
+        """
+        config, stats = self.config.share, self.share_stats
+        features = keyframe.features
+        free_features = np.flatnonzero(keyframe.point_ids < 0)
+        point_ids = np.array(
+            [point_id for point_id, point in self.map.points.items()
+             if keyframe.id not in point.sightings],
+            int,
+        )  # fmt: skip
+        if len(free_features) == 0 or len(point_ids) == 0:
+            return
+        world_to_camera = np.linalg.inv(keyframe.camera_to_world)
+        positions = np.array([self.map.points[point_id].position for point_id in point_ids])
+        # rough cut before the per-sighting work: in front and near the image (wide margin)
+        pixels, point_depth = association.project(positions, world_to_camera, self.intrinsics)
+        margin = config.search_px
+        near_view = (
+            (point_depth > 0.1)
+            & (pixels[:, 0] > -margin) & (pixels[:, 0] < self.intrinsics.width + margin)
+            & (pixels[:, 1] > -margin) & (pixels[:, 1] < self.intrinsics.height + margin)
+        )  # fmt: skip
+        point_ids, positions = point_ids[near_view], positions[near_view]
+        visible, descriptors = self._visible_with_descriptors(
+            point_ids, positions, keyframe.camera_to_world[:3, 3]
+        )
+        stats["angle"] += int((~visible).sum())
+        point_ids, positions = point_ids[visible], positions[visible]
+        if len(point_ids) == 0:
+            return
+        oldest_recent = keyframe.id - config.old_after
+        is_old = np.array(
+            [max(self.map.points[point_id].sightings) < oldest_recent for point_id in point_ids]
+        )
+        use_voxel_map = config.joint_voxel and self.mapper is not None
+
+        def match_with(world_to_camera_old, window, only_old=False, confident=False):
+            """Project recent points with the keyframe pose and old ones with the corrected
+            pose, then match."""
+            pixels = np.zeros((len(point_ids), 2))
+            depth = np.zeros(len(point_ids))
+            for selected, pose in ((~is_old, world_to_camera), (is_old, world_to_camera_old)):
+                if selected.any():
+                    pixels[selected], depth[selected] = association.project(
+                        positions[selected], pose, self.intrinsics
+                    )
+            keep = is_old if only_old else np.ones(len(point_ids), bool)
+            subset = np.flatnonzero(keep)
+            pairs, distances, bits, duplicates, counts = self._associate(
+                point_ids[subset], positions[subset], descriptors[subset], pixels[subset],
+                depth[subset], features, free_features, keyframe.depth, window, True,
+            )  # fmt: skip
+            if confident:  # only very similar descriptors start the correction
+                chosen = np.flatnonzero(bits <= config.confident_bits)
+                pairs, distances = [pairs[k] for k in chosen], distances[chosen]
+            return pairs, distances, duplicates, counts
+
+        # --- Start: drift correction for old points.
+        world_to_camera_old, source = world_to_camera, "none"
+        if voxel_link is not None:
+            world_to_camera_old, source = np.linalg.inv(voxel_link["camera_to_world"]), "voxel"
+        elif is_old.sum() >= config.min_old_points:
+            confident_pairs, _, _, _ = match_with(
+                world_to_camera, config.search_px, only_old=True, confident=True
+            )
+            if len(confident_pairs) >= config.min_old_points:
+                pose, agree = self._pose_from_matches(world_to_camera, confident_pairs, features)
+                if agree.sum() >= config.min_old_points:
+                    world_to_camera_old, source = pose, "features"
+        stats[f"drift_from_{source}"] += 1
+
+        # --- Rounds: match in the small window, re-solve the old-point pose, repeat.
+        for _ in range(max(1, config.rounds)):
+            stats["icp_rounds"] += 1
+            pairs, distances, duplicates, counts = match_with(world_to_camera_old, config.window_px)
+            old_pairs = [
+                pair for pair in pairs if max(self.map.points[pair[1]].sightings) < oldest_recent
+            ]
+            if len(old_pairs) < config.min_old_points:
+                break
+            pose, _ = self._pose_from_matches(
+                world_to_camera_old, old_pairs, features, keyframe, use_voxel_map
+            )
+            distance_moved, angle_moved = pose_change(
+                np.linalg.inv(world_to_camera_old), np.linalg.inv(pose)
+            )
+            world_to_camera_old = pose
+            if distance_moved < 1e-3 and angle_moved < 0.05:  # settled
+                break
+        for key in ("pairs_in_window", "pairs_look_alike", "not_mutual", "ties_duplicate",
+                    "ties_skipped"):  # fmt: skip
+            stats[key] += counts.get(key, 0)
+        stats["depth_disagree"] += counts.get("depth_rejected", 0)
+        stats["in_view"] += counts.get("in_view", 0)
+        drift_distance, drift_angle = pose_change(
+            keyframe.camera_to_world, np.linalg.inv(world_to_camera_old)
+        )
+        self.share_drift.append(
+            {"keyframe": keyframe.id, "source": source,
+             "drift_cm": drift_distance * 100, "drift_deg": drift_angle}
+        )  # fmt: skip
+
+        # --- Guard: old matches must agree with the old-point pose, and enough of them.
+        distance_of = dict(zip(pairs, distances.tolist(), strict=True))
+        is_old_pair = {
+            pair: max(self.map.points[pair[1]].sightings) < oldest_recent for pair in pairs
+        }
+        recent_pairs = [pair for pair in pairs if not is_old_pair[pair]]
+        old_pairs = [pair for pair in pairs if is_old_pair[pair]]
+        kept_old = []
+        if len(old_pairs) >= config.min_old_points:
+            feature_indices = np.array([feature_index for feature_index, _ in old_pairs])
+            world_points = np.array(
+                [self.map.points[point_id].position for _, point_id in old_pairs]
+            )
+            ba_config, scale = self.config.ba, self.config.orb.scale_factor
+            _, _, squared_error, behind = stereo_residuals(
+                world_to_camera_old, world_points, features.subset(feature_indices),
+                self.intrinsics, ba_config.baseline, scale,
+            )  # fmt: skip
+            agree = ~behind & (squared_error <= ba_config.chi2)
+            kept_old = [pair for pair, ok in zip(old_pairs, agree, strict=True) if ok]
+            stats["old_detached_error"] += len(old_pairs) - len(kept_old)
+            if len(kept_old) < config.min_old_points:
+                stats["old_detached_too_few"] += len(kept_old)
+                kept_old = []
+        else:
+            stats["old_detached_too_few"] += len(old_pairs)
+        for point_a, point_b in duplicates:
+            self.duplicate_candidates[(min(point_a, point_b), max(point_a, point_b))] = "duplicate"
+
+        # --- Attach.
+        for feature_index, point_id in recent_pairs + kept_old:
+            pair = (feature_index, point_id)
+            if config.truth_check:
+                self._record_tie(
+                    keyframe, feature_index, point_id, "old" if is_old_pair[pair] else "recent",
+                    float(distance_of[pair]), "n/a",
+                )  # fmt: skip
+            distance = distance_of[pair]
+            band = next(name for name, limit in PIXEL_BANDS if distance < limit)
+            stats[f"attached_{band}px"] += 1
+            self.map.observe(point_id, keyframe, feature_index)
+        stats["attached_recent"] += len(recent_pairs)
+        stats["attached_old"] += len(kept_old)
+
+    def _track_projection(self, features: Features, depth, predicted_pose: np.ndarray):
+        """tracker.track_by_projection (M3): this frame's pose from the local map by position.
+
+        Local map: the map points of the current keyframe and its best neighbours (sharing
+        the most points with it, up to the bundle adjustment window). Two rounds:
+          1. project them with the predicted pose; match within projection_wide_px (the
+             prediction can be several pixels off when the camera speeds up or turns);
+             re-solve the pose (refine_pose_with_depth: pixel + depth, Huber);
+          2. project again with that pose; match within projection_narrow_px; re-solve.
+        The matches that agree with the final pose (error within ba.chi2) are the inliers.
+        Same contract as _track_pnp: (camera_to_world, matched_points, inliers) or
+        (None, [], 0), in which case process() falls back to _track_pnp."""
+        stats = self.projection_stats
+        stats["tried"] += 1
+        keyframe = self.current_keyframe
+        neighbour_ids = [neighbour_id for neighbour_id, _ in self.map.covisible(keyframe)]
+        local_keyframes = [keyframe.id, *neighbour_ids[: self.config.ba.window - 1]]
+        point_ids = np.array(
+            list(dict.fromkeys(
+                int(point_id) for keyframe_id in local_keyframes
+                for point_id in self.map.keyframes[keyframe_id].point_ids if point_id >= 0
+            )),
+            int,
+        )  # fmt: skip
+        if len(point_ids) < self.config.orb.min_inliers:
+            stats["few_points"] += 1
+            return None, [], 0
+        positions = np.array([self.map.points[point_id].position for point_id in point_ids])
+        visible, descriptors = self._visible_with_descriptors(
+            point_ids, positions, predicted_pose[:3, 3]
+        )
+        point_ids, positions = point_ids[visible], positions[visible]
+        all_features = np.arange(len(features.pixels))
+        world_to_camera = np.linalg.inv(predicted_pose)
+        pairs, agree = [], np.zeros(0, bool)
+        for window in (self.tracker_config.projection_wide_px,
+                       self.tracker_config.projection_narrow_px):  # fmt: skip
+            pixels, point_depth = association.project(positions, world_to_camera, self.intrinsics)
+            pairs, _, _, _, _ = self._associate(
+                point_ids, positions, descriptors, pixels, point_depth, features, all_features,
+                depth, window, False,
+            )  # fmt: skip
+            if len(pairs) < self.config.orb.min_inliers:
+                stats["few_matches"] += 1
+                return None, [], 0
+            world_to_camera, agree = self._pose_from_matches(world_to_camera, pairs, features)
+        inliers = int(agree.sum())
+        if inliers < self.config.orb.min_inliers:
+            stats["few_inliers"] += 1
+            return None, [], 0
+        camera_to_world = np.linalg.inv(world_to_camera)
+        if not self._plausible(camera_to_world, predicted_pose):
+            stats["jump"] += 1
+            return None, [], 0
+        stats["ok"] += 1
+        matched_points = [pair for pair, ok in zip(pairs, agree, strict=True) if ok]
+        return camera_to_world, matched_points, inliers
 
     def _pairs_descriptor(self, keyframe, point_ids, projected, positions, free_features):
         """First matcher (share.matcher = descriptor): for each point, the free feature with the

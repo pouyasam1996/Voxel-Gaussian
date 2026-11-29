@@ -268,6 +268,9 @@ class TrackerConfig:
     edge_depth_ratio: float
     fuse_px: float
     refine_with_depth: bool
+    track_by_projection: bool  # attempt 1 against the local map by position (M3)
+    projection_wide_px: float  # first round: window around the predicted spot, px
+    projection_narrow_px: float  # second round, after the pose correction, px
     reloc_max_distance: float
     reloc_free_after: int
 
@@ -330,6 +333,11 @@ class ShareConfig:  # Tracker._share_by_position; replaces reuse and neighbour p
     tie_margin: float
     duplicate_distance: float
     truth_check: bool
+    window_px: float  # icp matcher: window after the pose correction
+    rounds: int  # icp matcher: match -> correct the pose -> match again, at most this often
+    confident_bits: int  # icp matcher: start correction from old matches this similar
+    joint_voxel: bool  # icp matcher: correct with features + voxel-map surface together
+    surface_sigma: float  # joint_voxel: typical gap of a depth point to the surface, m
 
 
 @dataclass
