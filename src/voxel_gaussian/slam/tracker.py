@@ -56,6 +56,11 @@ from voxel_gaussian.slam.schema import (
 )
 from voxel_gaussian.slam.timing import StageTimer
 
+# bits set in each byte value 0..255: counts differing descriptor bits after an XOR
+POPCOUNT = np.array([bin(value).count("1") for value in range(256)], np.uint8)
+# share, combined matcher: bands of pixel distance from the expected spot (name, upper limit)
+PIXEL_BANDS = [("0_3", 3.0), ("3_6", 6.0), ("6_10", 10.0), ("10_20", np.inf)]
+
 
 def _device_sync(device):
     """Function that waits for queued GPU work on `device` (None on the CPU)."""
@@ -110,6 +115,8 @@ class Tracker:
         # only one may run, and the comparison between them stays clean.
         # Sharing points by position (_share_by_position) replaces both the old reuse and the
         # descriptor-first sharing with neighbours (_fuse_points): one way to find points.
+        if config.share.matcher not in ("descriptor", "combined"):
+            raise ValueError("slam.share.matcher must be descriptor or combined")
         if config.share.enabled:
             if config.reuse.enabled or config.revisit.enabled:
                 raise ValueError("slam.share replaces slam.reuse and slam.revisit: switch them off")
@@ -120,9 +127,19 @@ class Tracker:
             [
                 "in_view", "angle", "no_depth", "depth_disagree", "no_feature_near",
                 "attached_recent", "attached_old", "old_detached_error", "old_detached_too_few",
+                # combined matcher only
+                "no_feature_in_window", "pairs_in_window", "pairs_look_alike", "not_mutual",
+                "ties_duplicate", "ties_drift_copy", "ties_skipped",
+                "attached_0_3px", "attached_3_6px", "attached_6_10px", "attached_10_20px",
             ],
             0,
         )  # fmt: skip
+        # combined matcher: pairs of points that tied for one feature, (low id, high id) ->
+        # "duplicate" or "drift_copy"; candidates for merging in milestone M5
+        self.duplicate_candidates: dict[tuple[int, int], str] = {}
+        # share.truth_check: every new sighting with what run_slam needs to judge it against
+        # the true poses (see _record_tie)
+        self.tie_records: list[dict] = []
         self.revisit = None
         if config.revisit.enabled:
             if config.reuse.enabled:
@@ -526,6 +543,11 @@ class Tracker:
                         and point is not None
                         and keyframe.id not in point.sightings
                     ):
+                        if self.config.share.truth_check:  # baseline for the share ties
+                            self._record_tie(
+                                keyframe, int(keyframe_feature), point_id, "tracking",
+                                float("nan"), "n/a",
+                            )  # fmt: skip
                         self.map.observe(point_id, keyframe, int(keyframe_feature))
                 # 2. more shared points: by position (slam.share), or else from the neighbouring
                 # keyframes: the previous one, then those sharing most points with it, up to the
@@ -673,47 +695,19 @@ class Tracker:
         stats["no_depth"] += int((~has_depth).sum())
         stats["depth_disagree"] += int((has_depth & ~agrees).sum())
         point_ids, projected, positions = point_ids[agrees], projected[agrees], positions[agrees]
-        # --- 2. Seen from a similar angle; the descriptor of the closest-angle camera.
-        camera_centre = keyframe.camera_to_world[:3, 3]
-        max_cos = np.cos(np.radians(config.max_angle_deg))
-        keep, descriptors = [], []
-        for index, point_id in enumerate(point_ids.tolist()):
-            to_us = camera_centre - positions[index]
-            to_us /= np.linalg.norm(to_us)
-            best_cos, best_descriptor = -2.0, None
-            for keyframe_id, feature_index in self.map.points[point_id].sightings.items():
-                other = self.map.keyframes[keyframe_id]
-                to_other = other.camera_to_world[:3, 3] - positions[index]
-                cos_angle = to_us @ to_other / max(np.linalg.norm(to_other), 1e-9)
-                if cos_angle > best_cos:
-                    best_cos = cos_angle
-                    best_descriptor = other.features.descriptors[feature_index]
-            if best_cos >= max_cos:
-                keep.append(index)
-                descriptors.append(best_descriptor)
-        stats["angle"] += len(point_ids) - len(keep)
-        if not keep:
+        # --- 2 + 4. Visible from a similar angle, then the matching itself.
+        projected_by_point = dict(zip(point_ids.tolist(), projected, strict=True))
+        if config.matcher == "combined":
+            pairs, tie_kinds = self._pairs_combined(
+                keyframe, point_ids, projected, positions, free_features
+            )
+        else:
+            pairs, tie_kinds = (
+                self._pairs_descriptor(keyframe, point_ids, projected, positions, free_features),
+                {},
+            )
+        if not pairs:
             return
-        point_ids, projected = point_ids[keep], projected[keep]
-        # --- 4. Close in the image AND similar-looking; best pairs first, each used once.
-        pixel_distance = np.linalg.norm(
-            projected[:, None, :] - keyframe.features.pixels[free_features][None, :, :], axis=2
-        )
-        descriptor_distance = hamming_distances(
-            np.array(descriptors), keyframe.features.descriptors[free_features]
-        )
-        allowed = (pixel_distance < config.search_px) & (descriptor_distance <= config.max_hamming)
-        score = np.where(allowed, descriptor_distance, np.inf)
-        best_feature = score.argmin(axis=1)
-        best_score = score[np.arange(len(point_ids)), best_feature]
-        taken, pairs = set(), []  # (feature index in keyframe, point id)
-        for point_index in np.argsort(best_score, kind="stable"):
-            feature_index = int(free_features[best_feature[point_index]])
-            if not np.isfinite(best_score[point_index]) or feature_index in taken:
-                continue
-            taken.add(feature_index)
-            pairs.append((feature_index, int(point_ids[point_index])))
-        stats["no_feature_near"] += len(point_ids) - len(pairs)
         # --- 5. Check the old points against one pose of their own.
         oldest_recent = keyframe.id - config.old_after
         is_old = [max(self.map.points[point_id].sightings) < oldest_recent for _, point_id in pairs]
@@ -744,9 +738,223 @@ class Tracker:
             stats["old_detached_too_few"] += len(old_pairs)
         # --- Attach.
         for feature_index, point_id in recent_pairs + kept_old:
+            if config.truth_check:
+                is_old_pair = (feature_index, point_id) in kept_old
+                self._record_tie(
+                    keyframe, feature_index, point_id, "old" if is_old_pair else "recent",
+                    float(np.linalg.norm(
+                        projected_by_point[point_id] - keyframe.features.pixels[feature_index]
+                    )),
+                    tie_kinds.get((feature_index, point_id), "n/a"),
+                )  # fmt: skip
             self.map.observe(point_id, keyframe, feature_index)
         stats["attached_recent"] += len(recent_pairs)
         stats["attached_old"] += len(kept_old)
+
+    def _record_tie(
+        self, keyframe: Keyframe, feature_index: int, point_id: int, source: str,
+        pixel_distance: float, tie: str,
+    ) -> None:  # fmt: skip
+        """share.truth_check: remember a new sighting, before it is added, with the point's
+        first sighting. run_slam lifts both features to 3D with the TRUE poses: if they are the
+        same physical point, the two 3D positions agree (up to depth noise)."""
+        sightings = self.map.points[point_id].sightings
+        first_keyframe = min(sightings)
+        self.tie_records.append(
+            {
+                "keyframe": keyframe.id, "feature": feature_index,
+                "first_keyframe": first_keyframe, "first_feature": sightings[first_keyframe],
+                "source": source, "pixel_distance": pixel_distance, "tie": tie,
+            }
+        )  # fmt: skip
+
+    def _pairs_descriptor(self, keyframe, point_ids, projected, positions, free_features):
+        """First matcher (share.matcher = descriptor): for each point, the free feature with the
+        closest descriptor within search_px; best pairs first, each feature used once.
+        Returns [(feature index in keyframe, point id)]."""
+        config, stats = self.config.share, self.share_stats
+        # --- 2. Seen from a similar angle; the descriptor of the closest-angle camera.
+        camera_centre = keyframe.camera_to_world[:3, 3]
+        max_cos = np.cos(np.radians(config.max_angle_deg))
+        keep, descriptors = [], []
+        for index, point_id in enumerate(point_ids.tolist()):
+            to_us = camera_centre - positions[index]
+            to_us /= np.linalg.norm(to_us)
+            best_cos, best_descriptor = -2.0, None
+            for keyframe_id, feature_index in self.map.points[point_id].sightings.items():
+                other = self.map.keyframes[keyframe_id]
+                to_other = other.camera_to_world[:3, 3] - positions[index]
+                cos_angle = to_us @ to_other / max(np.linalg.norm(to_other), 1e-9)
+                if cos_angle > best_cos:
+                    best_cos = cos_angle
+                    best_descriptor = other.features.descriptors[feature_index]
+            if best_cos >= max_cos:
+                keep.append(index)
+                descriptors.append(best_descriptor)
+        stats["angle"] += len(point_ids) - len(keep)
+        if not keep:
+            return []
+        point_ids, projected = point_ids[keep], projected[keep]
+        # --- 4. Close in the image AND similar-looking; best pairs first, each used once.
+        pixel_distance = np.linalg.norm(
+            projected[:, None, :] - keyframe.features.pixels[free_features][None, :, :], axis=2
+        )
+        descriptor_distance = hamming_distances(
+            np.array(descriptors), keyframe.features.descriptors[free_features]
+        )
+        allowed = (pixel_distance < config.search_px) & (descriptor_distance <= config.max_hamming)
+        score = np.where(allowed, descriptor_distance, np.inf)
+        best_feature = score.argmin(axis=1)
+        best_score = score[np.arange(len(point_ids)), best_feature]
+        taken, pairs = set(), []  # (feature index in keyframe, point id)
+        for point_index in np.argsort(best_score, kind="stable"):
+            feature_index = int(free_features[best_feature[point_index]])
+            if not np.isfinite(best_score[point_index]) or feature_index in taken:
+                continue
+            taken.add(feature_index)
+            pairs.append((feature_index, int(point_ids[point_index])))
+        stats["no_feature_near"] += len(point_ids) - len(pairs)
+        return pairs
+
+    def _pairs_combined(self, keyframe, point_ids, projected, positions, free_features):
+        """Second matcher (share.matcher = combined): look AND location decide together.
+
+        Both are evidence that a feature is a map point: a similar descriptor, and landing where
+        the pose says the point should be. So every pair within search_px gets one score,
+          score = descriptor bits + bits_per_px * pixels from the expected spot,
+        lower is better. A pair is kept only if it is mutual: the point's best feature, and the
+        feature's best point. If the feature's runner-up point scores within tie_margin, the
+        choice is unsure; what that means depends on the two tied points:
+          - close in the map (under duplicate_distance): one corner stored twice. Keep the best,
+            record the two as duplicates;
+          - far apart, one old and one recent: probably the same corner, stored before and after
+            drift moved the map. Keep the best, record them as possible duplicates;
+          - far apart, same age: two different corners that look alike (keyboard keys). Skip.
+        Recorded duplicates are only candidates; merging them (milestone M5) must check that
+        they are never seen as two separate features in one keyframe.
+        Returns ([(feature index in keyframe, point id)], {pair: tie kind}).
+        """
+        config, stats = self.config.share, self.share_stats
+        if len(point_ids) == 0:
+            return [], {}
+        # --- 2. Seen from a similar angle; the descriptor of the closest-angle camera. All
+        # sightings of all points in one flat list, so the angles are one array operation.
+        sighting_point, sighting_keyframe, sighting_feature = [], [], []
+        for point_index, point_id in enumerate(point_ids.tolist()):
+            for keyframe_id, feature_index in self.map.points[point_id].sightings.items():
+                sighting_point.append(point_index)
+                sighting_keyframe.append(keyframe_id)
+                sighting_feature.append(feature_index)
+        sighting_point = np.array(sighting_point)
+        sighting_keyframe = np.array(sighting_keyframe)
+        sighting_feature = np.array(sighting_feature)
+        camera_centres = np.array([other.camera_to_world[:3, 3] for other in self.map.keyframes])
+        to_us = keyframe.camera_to_world[:3, 3] - positions
+        to_us /= np.linalg.norm(to_us, axis=1, keepdims=True)
+        to_other = camera_centres[sighting_keyframe] - positions[sighting_point]
+        cos_angle = (to_us[sighting_point] * to_other).sum(1) / np.maximum(
+            np.linalg.norm(to_other, axis=1), 1e-9
+        )
+        # per point, its sighting with the largest cosine (smallest angle): sort by point,
+        # then by cosine (largest first), and take the first entry of each point
+        order = np.lexsort((-cos_angle, sighting_point))
+        first = order[np.r_[True, sighting_point[order][1:] != sighting_point[order][:-1]]]
+        best_cos = np.full(len(point_ids), -2.0)
+        best_cos[sighting_point[first]] = cos_angle[first]
+        best_sighting = np.zeros(len(point_ids), int)
+        best_sighting[sighting_point[first]] = first
+        visible = best_cos >= np.cos(np.radians(config.max_angle_deg))
+        stats["angle"] += int((~visible).sum())
+        if not visible.any():
+            return [], {}
+        point_ids, projected, positions = point_ids[visible], projected[visible], positions[visible]
+        best_sighting = best_sighting[visible]
+        descriptors = np.array(
+            [
+                self.map.keyframes[keyframe_id].features.descriptors[feature_index]
+                for keyframe_id, feature_index in zip(
+                    sighting_keyframe[best_sighting], sighting_feature[best_sighting], strict=True
+                )
+            ]
+        )
+        # old = seen only by keyframes at least old_after back (same rule as the guard)
+        oldest_recent = keyframe.id - config.old_after
+        is_old = np.array(
+            [max(self.map.points[point_id].sightings) < oldest_recent for point_id in point_ids]
+        )
+
+        # --- 4a. Candidate pairs: only those within search_px (not every point x feature).
+        feature_pixels = keyframe.features.pixels[free_features]
+        pixel_distance = np.linalg.norm(projected[:, None, :] - feature_pixels[None, :, :], axis=2)
+        pair_point, pair_feature = np.nonzero(pixel_distance < config.search_px)
+        stats["no_feature_in_window"] += len(point_ids) - len(np.unique(pair_point))
+        if len(pair_point) == 0:
+            return [], {}
+        # descriptor bits that differ, per pair: XOR the 32 bytes, count the 1 bits
+        differing = np.bitwise_xor(
+            descriptors[pair_point], keyframe.features.descriptors[free_features][pair_feature]
+        )
+        descriptor_bits = POPCOUNT[differing].sum(1).astype(float)
+        look_alike = descriptor_bits <= config.max_hamming
+        stats["pairs_in_window"] += len(pair_point)
+        stats["pairs_look_alike"] += int(look_alike.sum())
+        pair_point, pair_feature = pair_point[look_alike], pair_feature[look_alike]
+        pair_distance = pixel_distance[pair_point, pair_feature]
+        score = descriptor_bits[look_alike] + config.bits_per_px * pair_distance
+        if len(score) == 0:
+            return [], {}
+
+        # --- 4b. Mutual best, then the near-tie rules.
+        def best_by(group: np.ndarray):
+            """Pairs sorted by `group`, then score; plus where each group starts (its best)."""
+            order = np.lexsort((score, group))
+            starts = np.r_[True, group[order][1:] != group[order][:-1]]
+            return order, starts
+
+        order, starts = best_by(pair_point)
+        best_pair_of_point = dict(
+            zip(pair_point[order[starts]].tolist(), order[starts].tolist(), strict=True)
+        )
+        order, starts = best_by(pair_feature)
+        best_pair_of_feature = {}
+        runner_up_of_feature = {}
+        group_start = np.flatnonzero(starts)
+        group_end = np.r_[group_start[1:], len(order)]
+        for start, end in zip(group_start.tolist(), group_end.tolist(), strict=True):
+            feature_column = int(pair_feature[order[start]])
+            best_pair_of_feature[feature_column] = int(order[start])
+            if end - start > 1:
+                runner_up_of_feature[feature_column] = int(order[start + 1])
+
+        pairs, tie_kinds = [], {}
+        for feature_column, pair_index in best_pair_of_feature.items():
+            point_index = int(pair_point[pair_index])
+            if best_pair_of_point[point_index] != pair_index:  # not the point's best feature
+                stats["not_mutual"] += 1
+                continue
+            tie = "clear"
+            runner_up = runner_up_of_feature.get(feature_column)
+            if runner_up is not None and score[runner_up] - score[pair_index] < config.tie_margin:
+                other_index = int(pair_point[runner_up])
+                apart = np.linalg.norm(positions[point_index] - positions[other_index])
+                if apart < config.duplicate_distance:
+                    tie = "duplicate"
+                elif is_old[point_index] != is_old[other_index]:
+                    tie = "drift_copy"
+                else:
+                    stats["ties_skipped"] += 1
+                    continue
+                stats[f"ties_{tie}"] += 1
+                point_a, point_b = int(point_ids[point_index]), int(point_ids[other_index])
+                self.duplicate_candidates[(min(point_a, point_b), max(point_a, point_b))] = tie
+            pair = (int(free_features[feature_column]), int(point_ids[point_index]))
+            pairs.append(pair)
+            tie_kinds[pair] = tie
+            # where accepted pairs landed relative to the expected spot
+            distance = pair_distance[pair_index]
+            band = next(name for name, limit in PIXEL_BANDS if distance < limit)
+            stats[f"attached_{band}px"] += 1
+        return pairs, tie_kinds
 
     def _fuse_points(self, keyframe: Keyframe, other: Keyframe) -> None:
         """Features of keyframe that match a map point of `other` by descriptor AND project

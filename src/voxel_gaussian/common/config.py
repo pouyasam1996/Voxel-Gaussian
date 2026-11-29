@@ -325,6 +325,11 @@ class ShareConfig:  # Tracker._share_by_position; replaces reuse and neighbour p
     depth_agree: float
     old_after: int
     min_old_points: int
+    matcher: str  # "descriptor" (closest look in the window) or "combined" (look + location)
+    bits_per_px: float
+    tie_margin: float
+    duplicate_distance: float
+    truth_check: bool
 
 
 @dataclass

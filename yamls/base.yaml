@@ -80,6 +80,13 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     depth_agree: 0.05      # measured depth must agree with the point's depth within this share
     old_after: 20          # "old" point: seen only by keyframes at least this many keyframes back
     min_old_points: 15     # old points kept only if at least this many agree on one pose
+    matcher: descriptor    # descriptor: closest look in the window (first version, unchanged)
+                           # combined: score = descriptor bits + bits_per_px * pixel distance,
+                           # mutual best only, near-ties decided by tie rules (tracker.py)
+    bits_per_px: 2.0       # combined: one pixel away from the expected spot costs this many bits
+    tie_margin: 5.0        # combined: a runner-up within this many score units is a near-tie
+    duplicate_distance: 0.05  # combined: tied points closer than this (m) are one point twice
+    truth_check: false     # record every tie; run_slam measures it with the true poses
   map:                     # voxel map built while tracking (TSDF settings: tsdf section below)
     enabled: true
     settle_after: 10       # fuse a keyframe once this many newer ones exist (left BA's window)

@@ -184,6 +184,58 @@ if slam_config.share.enabled:  # sharing points by position (slam.share)
         "attached_old_per_keyframe": share_stats["attached_old"] / len(keyframe_indices),
         "attached_recent_per_keyframe": share_stats["attached_recent"] / len(keyframe_indices),
     }
+if slam_config.share.enabled:
+    duplicate_kinds = list(tracker.duplicate_candidates.values())
+    result["share"]["duplicate_candidates"] = {
+        "duplicate": duplicate_kinds.count("duplicate"),
+        "drift_copy": duplicate_kinds.count("drift_copy"),
+    }
+if slam_config.share.truth_check and tracker.tie_records:
+    # Judge every recorded sighting with the TRUE poses: lift the new feature and the point's
+    # first feature to 3D with their keyframes' true poses and their measured depth. The same
+    # physical point gives (nearly) the same position. Depth noise alone moves some correct
+    # ties past 5 cm on real sensors, so compare groups with each other (and with "tracking",
+    # the sightings from ordinary tracking) rather than reading the rates as absolute.
+    def true_position(keyframe_id: int, feature_index: int) -> np.ndarray:
+        keyframe = tracker.map.keyframes[keyframe_id]
+        (u, v) = keyframe.features.pixels[feature_index]
+        depth = keyframe.features.depth[feature_index]
+        camera_point = intrinsics.backproject(np.array([u]), np.array([v]), np.array([depth]))[0]
+        true_pose = true_poses[keyframe.frame]
+        return true_pose[:3, :3] @ camera_point + true_pose[:3, 3]
+
+    tie_errors = np.array(
+        [
+            np.linalg.norm(
+                true_position(record["keyframe"], record["feature"])
+                - true_position(record["first_keyframe"], record["first_feature"])
+            )
+            for record in tracker.tie_records
+        ]
+    )
+
+    def truth_summary(selected: np.ndarray) -> dict:
+        errors = tie_errors[selected]
+        return {
+            "count": len(errors),
+            "over_5cm": float(np.mean(errors > 0.05)) if len(errors) else float("nan"),
+            "over_10cm": float(np.mean(errors > 0.10)) if len(errors) else float("nan"),
+        }
+
+    sources = np.array([record["source"] for record in tracker.tie_records])
+    ties = np.array([record["tie"] for record in tracker.tie_records])
+    distances = np.array([record["pixel_distance"] for record in tracker.tie_records])
+    shared = sources != "tracking"
+    truth = {"tracking (baseline)": truth_summary(sources == "tracking")}
+    truth["share, all"] = truth_summary(shared)
+    for source in ["recent", "old"]:
+        truth[f"share, {source}"] = truth_summary(sources == source)
+    for low, high in [(0, 3), (3, 6), (6, 10), (10, 20)]:
+        in_band = shared & (distances >= low) & (distances < high)
+        truth[f"share, {low}-{high} px"] = truth_summary(in_band)
+    for tie in ["clear", "duplicate", "drift_copy"]:
+        truth[f"share, tie {tie}"] = truth_summary(shared & (ties == tie))
+    result["share_truth"] = truth
 if tracker.bundle_adjustment is not None and slam_config.ba.depth_check:
     # per distance band: depth / pixel errors after each solve vs the noise the model assumes
     result["ba_depth_check"] = tracker.bundle_adjustment.depth_check_summary()
@@ -321,6 +373,13 @@ if "reuse" in result:
     print("map reuse:", result["reuse"])
 if "share" in result:
     print("share:", result["share"])
+if "share_truth" in result:
+    print("share truth check (share of ties over 5 cm / 10 cm off, true poses):")
+    for group, values in result["share_truth"].items():
+        print(
+            f"  {group:<24} n={values['count']:>7}"
+            f"  {values['over_5cm']:.3f}  {values['over_10cm']:.3f}"
+        )
 if "ba_depth_check" in result:
     print("depth check:", result["ba_depth_check"])
 if "revisit" in result:
