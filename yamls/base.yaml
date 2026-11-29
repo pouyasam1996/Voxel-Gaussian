@@ -48,6 +48,7 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     dense_link_sigma: 0.0007 # typical error of one dense keyframe link, m. Depends on the depth
                              # sensor: 0.0007 tuned on Replica; TUM in yamls/experiments/tum.yaml
     max_fixed_keyframes: 20  # anchor keyframes kept (those sharing the most points); speed cap
+    depth_check: false     # after each solve: depth and pixel error by distance (measurement only)
   reuse:                   # coming back to mapped areas ("light loop closure"), at each keyframe
     enabled: true          # only with bundle adjustment on
     skip_recent: 20        # keyframes this recent are ordinary neighbours, not revisits
@@ -71,6 +72,14 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     confirm: 3             # keyframes in a row that must agree before a revisit counts
     agree: 0.03            # two corrections agree within this distance, m
     agree_deg: 1.5         # ... and this angle, degrees
+  share:                   # at each keyframe: reuse the map points in view, recent or old
+    enabled: false         # needs ba on and reuse + revisit off; replaces neighbour sharing too
+    search_px: 20.0        # a point may land this far from its feature (drift), px
+    max_angle_deg: 60.0    # a point counts as visible if a camera that saw it looked within this
+    max_hamming: 50        # descriptor bits allowed to differ (of 256)
+    depth_agree: 0.05      # measured depth must agree with the point's depth within this share
+    old_after: 20          # "old" point: seen only by keyframes at least this many keyframes back
+    min_old_points: 15     # old points kept only if at least this many agree on one pose
   map:                     # voxel map built while tracking (TSDF settings: tsdf section below)
     enabled: true
     settle_after: 10       # fuse a keyframe once this many newer ones exist (left BA's window)

@@ -65,6 +65,7 @@ columns = [
     ("ms/frame", "ms_per_frame_all"),
     ("p95_ms", "frame_ms_p95_all"),
     ("revisits", None),  # reuse accepted, or revisits confirmed (see revisit_count)
+    ("cams/pt", "cameras_per_point_mean"),
 ]
 name_width = max(len(run["name"]) for run in runs) + 2
 dataset_width = max(len(run["dataset"]) for run in runs) + 2
@@ -93,3 +94,20 @@ if stage_names:
         shares = [stages.get(name, {}).get("share") for stages in stage_tables]
         print(f"{name:<{stage_width}}" + "".join(cell(share, 9) for share in shares))
     print("run k = k-th folder in table 1")
+
+# --- Table 3: depth check (slam.ba.depth_check), one block per run that has it
+depth_runs = [
+    (k + 1, run["result"]["ba_depth_check"])
+    for k, run in enumerate(runs)
+    if run["result"].get("ba_depth_check")
+]
+if depth_runs:
+    print()
+    print("depth check: measured error vs the noise the model assumes, per distance band")
+    header = ["sightings", "depth_rms_mm", "depth_assumed_mm", "pixel_rms_px", "pixel_assumed_px"]
+    print(f"{'run':>4}{'band':>8}" + "".join(f"{title:>18}" for title in header))
+    for run_number, bands in depth_runs:
+        for band, values in bands.items():
+            print(
+                f"{run_number:>4}{band:>8}" + "".join(cell(values.get(key), 18) for key in header)
+            )

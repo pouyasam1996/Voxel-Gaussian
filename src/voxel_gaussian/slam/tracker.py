@@ -43,6 +43,7 @@ from voxel_gaussian.slam.features import (
     pose_change,
     refine_pose_with_depth,
     solve_pnp,
+    stereo_residuals,
 )
 from voxel_gaussian.slam.keyframe import Map
 from voxel_gaussian.slam.mapper import Mapper
@@ -107,6 +108,21 @@ class Tracker:
         # Revisit search through the voxel map (slam/revisit.py). It replaces the pose-based
         # map reuse (_revisit below): both merge points and move poses for the same drift, so
         # only one may run, and the comparison between them stays clean.
+        # Sharing points by position (_share_by_position) replaces both the old reuse and the
+        # descriptor-first sharing with neighbours (_fuse_points): one way to find points.
+        if config.share.enabled:
+            if config.reuse.enabled or config.revisit.enabled:
+                raise ValueError("slam.share replaces slam.reuse and slam.revisit: switch them off")
+            if not config.ba.enabled:
+                raise ValueError("slam.share needs slam.ba switched on")
+        # what _share_by_position attached and why it skipped points (results.yaml "share")
+        self.share_stats = dict.fromkeys(
+            [
+                "in_view", "angle", "no_depth", "depth_disagree", "no_feature_near",
+                "attached_recent", "attached_old", "old_detached_error", "old_detached_too_few",
+            ],
+            0,
+        )  # fmt: skip
         self.revisit = None
         if config.revisit.enabled:
             if config.reuse.enabled:
@@ -511,9 +527,12 @@ class Tracker:
                         and keyframe.id not in point.sightings
                     ):
                         self.map.observe(point_id, keyframe, int(keyframe_feature))
-                # 2. more shared points from the neighbouring keyframes: the previous one,
-                # then those sharing most points with it, up to the bundle adjustment window
-                if previous is not None:
+                # 2. more shared points: by position (slam.share), or else from the neighbouring
+                # keyframes: the previous one, then those sharing most points with it, up to the
+                # bundle adjustment window
+                if self.config.share.enabled:
+                    self._share_by_position(keyframe)
+                elif previous is not None:
                     neighbours = [previous.id] + [
                         neighbour_id
                         for neighbour_id, _ in self.map.covisible(previous)
@@ -597,6 +616,137 @@ class Tracker:
                 if self.timer.sync is not None:
                     self.timer.sync()
             self.finish_ms = (time.perf_counter() - start_time) * 1000
+
+    def _share_by_position(self, keyframe: Keyframe) -> None:
+        """Attach keyframe's free features to the map points already in view (recent or old).
+
+        We know roughly where the camera is, so we know where each existing point must appear
+        in the image; looks only decide among the features close to that spot:
+          1. every point this keyframe doesn't see yet, projected with its pose: in front of
+             the camera and inside the image;
+          2. seen from a similar angle: some camera that saw the point looked at it within
+             max_angle_deg of our direction (ORB descriptors change with the viewpoint);
+          3. not hidden and really there: our measured depth at that pixel agrees with the
+             point's depth within depth_agree (much less = something in front of it);
+          4. a free feature within search_px whose descriptor is within max_hamming of the
+             point's, taken from its camera with the closest angle; best pairs first, each
+             feature and point used once;
+          5. old points (seen only by keyframes at least old_after keyframes back) are where a
+             wrong tie would hurt most: the pose is re-solved from them alone, those that
+             disagree with it are dropped, and if fewer than min_old_points agree, none are
+             kept. Recent points are left to bundle adjustment's outlier check.
+        """
+        config, stats, intrinsics = self.config.share, self.share_stats, self.intrinsics
+        free_features = np.flatnonzero(keyframe.point_ids < 0)
+        point_ids = np.array(
+            [point_id for point_id, point in self.map.points.items()
+             if keyframe.id not in point.sightings],
+            int,
+        )  # fmt: skip
+        if len(free_features) == 0 or len(point_ids) == 0:
+            return
+        # --- 1. In view.
+        positions = np.array([self.map.points[point_id].position for point_id in point_ids])
+        world_to_camera = np.linalg.inv(keyframe.camera_to_world)
+        camera_points = positions @ world_to_camera[:3, :3].T + world_to_camera[:3, 3]
+        point_depth = camera_points[:, 2]
+        safe_depth = np.maximum(point_depth, 1e-6)
+        u = intrinsics.fx * camera_points[:, 0] / safe_depth + intrinsics.cx
+        v = intrinsics.fy * camera_points[:, 1] / safe_depth + intrinsics.cy
+        in_view = (
+            (point_depth > 0.1)
+            & (u >= 0) & (u < intrinsics.width - 0.5)
+            & (v >= 0) & (v < intrinsics.height - 0.5)
+        )  # fmt: skip
+        point_ids, point_depth = point_ids[in_view], point_depth[in_view]
+        projected, positions = np.stack([u, v], 1)[in_view], positions[in_view]
+        stats["in_view"] += len(point_ids)
+        if len(point_ids) == 0:
+            return
+        # --- 3. (first: cheapest) measured depth at the projected pixel agrees.
+        rows = np.round(projected[:, 1]).astype(int)
+        columns = np.round(projected[:, 0]).astype(int)
+        measured_depth = keyframe.depth[rows, columns]
+        has_depth = measured_depth > 0
+        depth_gap = np.abs(measured_depth - point_depth)
+        agrees = has_depth & (depth_gap <= config.depth_agree * point_depth)
+        stats["no_depth"] += int((~has_depth).sum())
+        stats["depth_disagree"] += int((has_depth & ~agrees).sum())
+        point_ids, projected, positions = point_ids[agrees], projected[agrees], positions[agrees]
+        # --- 2. Seen from a similar angle; the descriptor of the closest-angle camera.
+        camera_centre = keyframe.camera_to_world[:3, 3]
+        max_cos = np.cos(np.radians(config.max_angle_deg))
+        keep, descriptors = [], []
+        for index, point_id in enumerate(point_ids.tolist()):
+            to_us = camera_centre - positions[index]
+            to_us /= np.linalg.norm(to_us)
+            best_cos, best_descriptor = -2.0, None
+            for keyframe_id, feature_index in self.map.points[point_id].sightings.items():
+                other = self.map.keyframes[keyframe_id]
+                to_other = other.camera_to_world[:3, 3] - positions[index]
+                cos_angle = to_us @ to_other / max(np.linalg.norm(to_other), 1e-9)
+                if cos_angle > best_cos:
+                    best_cos = cos_angle
+                    best_descriptor = other.features.descriptors[feature_index]
+            if best_cos >= max_cos:
+                keep.append(index)
+                descriptors.append(best_descriptor)
+        stats["angle"] += len(point_ids) - len(keep)
+        if not keep:
+            return
+        point_ids, projected = point_ids[keep], projected[keep]
+        # --- 4. Close in the image AND similar-looking; best pairs first, each used once.
+        pixel_distance = np.linalg.norm(
+            projected[:, None, :] - keyframe.features.pixels[free_features][None, :, :], axis=2
+        )
+        descriptor_distance = hamming_distances(
+            np.array(descriptors), keyframe.features.descriptors[free_features]
+        )
+        allowed = (pixel_distance < config.search_px) & (descriptor_distance <= config.max_hamming)
+        score = np.where(allowed, descriptor_distance, np.inf)
+        best_feature = score.argmin(axis=1)
+        best_score = score[np.arange(len(point_ids)), best_feature]
+        taken, pairs = set(), []  # (feature index in keyframe, point id)
+        for point_index in np.argsort(best_score, kind="stable"):
+            feature_index = int(free_features[best_feature[point_index]])
+            if not np.isfinite(best_score[point_index]) or feature_index in taken:
+                continue
+            taken.add(feature_index)
+            pairs.append((feature_index, int(point_ids[point_index])))
+        stats["no_feature_near"] += len(point_ids) - len(pairs)
+        # --- 5. Check the old points against one pose of their own.
+        oldest_recent = keyframe.id - config.old_after
+        is_old = [max(self.map.points[point_id].sightings) < oldest_recent for _, point_id in pairs]
+        old_pairs = [pair for pair, old in zip(pairs, is_old, strict=True) if old]
+        recent_pairs = [pair for pair, old in zip(pairs, is_old, strict=True) if not old]
+        kept_old = []
+        if len(old_pairs) >= config.min_old_points:
+            feature_indices = np.array([feature_index for feature_index, _ in old_pairs])
+            world_points = np.array(
+                [self.map.points[point_id].position for _, point_id in old_pairs]
+            )
+            old_features = keyframe.features.subset(feature_indices)
+            ba_config, scale = self.config.ba, self.config.orb.scale_factor
+            pose_from_old, _ = refine_pose_with_depth(
+                world_to_camera, world_points, old_features, intrinsics,
+                ba_config.baseline, scale, ba_config.chi2,
+            )  # fmt: skip
+            _, _, squared_error, behind = stereo_residuals(
+                pose_from_old, world_points, old_features, intrinsics, ba_config.baseline, scale
+            )
+            agree_with_pose = ~behind & (squared_error <= ba_config.chi2)
+            kept_old = [pair for pair, ok in zip(old_pairs, agree_with_pose, strict=True) if ok]
+            stats["old_detached_error"] += len(old_pairs) - len(kept_old)
+            if len(kept_old) < config.min_old_points:
+                stats["old_detached_too_few"] += len(kept_old)
+                kept_old = []
+        else:
+            stats["old_detached_too_few"] += len(old_pairs)
+        # --- Attach.
+        for feature_index, point_id in recent_pairs + kept_old:
+            self.map.observe(point_id, keyframe, feature_index)
+        stats["attached_recent"] += len(recent_pairs)
+        stats["attached_old"] += len(kept_old)
 
     def _fuse_points(self, keyframe: Keyframe, other: Keyframe) -> None:
         """Features of keyframe that match a map point of `other` by descriptor AND project

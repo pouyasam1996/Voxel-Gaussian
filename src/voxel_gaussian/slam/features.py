@@ -165,6 +165,60 @@ def hamming_distances(descriptors_a: np.ndarray, descriptors_b: np.ndarray) -> n
     return bits_a @ (1 - bits_b).T + (1 - bits_a) @ bits_b.T
 
 
+def stereo_residuals(
+    world_to_camera: np.ndarray,
+    world_points: np.ndarray,
+    features: Features,
+    intrinsics: Intrinsics,
+    baseline: float,
+    pyramid_scale: float,
+):
+    """The bundle adjustment measurement of each matched feature at a pose, map points fixed.
+
+    Each feature's depth is written as a virtual second camera `baseline` to the right:
+    u_R = u - fx * b / d. Residual = predicted (u, v, u_R) minus measured, in pixels; features
+    without depth keep only (u, v). Returns (camera points, residuals (N, 3), squared error in
+    noise units (N,), behind (N,) = point at or behind the camera: its residual is meaningless).
+    Used by refine_pose_with_depth and by the check of shared old points (tracker).
+    """
+    focal_x, focal_y = intrinsics.fx, intrinsics.fy
+    centre_x, centre_y = intrinsics.cx, intrinsics.cy
+    # A point at depth d appears focal_times_baseline / d pixels further left in the
+    # virtual right camera (its disparity).
+    focal_times_baseline = focal_x * baseline
+    has_depth = features.depth > 0
+    # What was measured for each feature: (u, v) in the image and u_R in the virtual camera.
+    measured_u_v_right = np.stack(
+        [
+            features.pixels[:, 0],
+            features.pixels[:, 1],
+            features.pixels[:, 0] - focal_times_baseline / np.where(has_depth, features.depth, 1),
+        ],
+        1,
+    )
+    # Features found on coarser pyramid levels are located less precisely.
+    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2
+    # Where the map points are in the camera (x, y, z: camera axes, z = depth).
+    camera_points = world_points @ world_to_camera[:3, :3].T + world_to_camera[:3, 3]
+    x, y, z = camera_points.T
+    behind = z <= 1e-6
+    z = np.where(behind, 1.0, z)  # only so the division below is defined; flagged in `behind`
+    residuals = (
+        np.stack(
+            [
+                focal_x * x / z + centre_x,
+                focal_y * y / z + centre_y,
+                focal_x * x / z + centre_x - focal_times_baseline / z,
+            ],
+            1,
+        )
+        - measured_u_v_right
+    )
+    residuals[~has_depth, 2] = 0.0  # no u_R measurement
+    squared_error = (residuals**2).sum(1) / noise_variance
+    return camera_points, residuals, squared_error, behind
+
+
 def refine_pose_with_depth(
     world_to_camera: np.ndarray,
     world_points: np.ndarray,
@@ -188,52 +242,23 @@ def refine_pose_with_depth(
     times). Returns (world_to_camera, number of rejected step lengths).
     """
     focal_x, focal_y = intrinsics.fx, intrinsics.fy
-    centre_x, centre_y = intrinsics.cx, intrinsics.cy
     # A point at depth d appears focal_times_baseline / d pixels further left in the
     # virtual right camera (its disparity).
     focal_times_baseline = focal_x * baseline
     has_depth = features.depth > 0
-
-    # What was measured for each feature: (u, v) in the image and u_R in the virtual camera.
-    measured_u_v_right = np.stack(
-        [
-            features.pixels[:, 0],
-            features.pixels[:, 1],
-            features.pixels[:, 0] - focal_times_baseline / np.where(has_depth, features.depth, 1),
-        ],
-        1,
-    )
     # Features found on coarser pyramid levels are located less precisely.
     noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2
 
     def robust_residuals(world_to_camera_estimate: np.ndarray):
         """Camera points, residuals and robust cost at a pose; None if a point is behind it."""
-        # Where the map points are in the camera with this estimate (x, y, z: camera axes,
-        # z = depth).
-        camera_points = (
-            world_points @ world_to_camera_estimate[:3, :3].T + world_to_camera_estimate[:3, 3]
+        camera_points, residuals, squared_error, behind = stereo_residuals(
+            world_to_camera_estimate, world_points, features, intrinsics, baseline, pyramid_scale
         )
-        x, y, z = camera_points.T
-        if np.any(z <= 1e-6):  # a point behind the camera: this pose is wrong
+        if np.any(behind):  # a point behind the camera: this pose is wrong
             return None
-        # Residuals: predicted (u, v, u_R) minus measured, in pixels.
-        residuals = (
-            np.stack(
-                [
-                    focal_x * x / z + centre_x,
-                    focal_y * y / z + centre_y,
-                    focal_x * x / z + centre_x - focal_times_baseline / z,
-                ],
-                1,
-            )
-            - measured_u_v_right
-        )
-        # features without depth have no u_R measurement: zero that row
-        residuals[~has_depth, 2] = 0.0
         # Robust cost: the sum the Huber weights below minimise. Each feature's squared error
         # s (in noise units) counts fully up to the threshold c, and as 2 sqrt(c s) - c beyond
         # it (grows like the error, not its square, so wrong matches count less).
-        squared_error = (residuals**2).sum(1) / noise_variance
         cost = np.where(
             squared_error <= huber_threshold_squared,
             squared_error,

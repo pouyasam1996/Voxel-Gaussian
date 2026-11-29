@@ -284,6 +284,7 @@ class LocalBAConfig:
     dense_links: bool
     dense_link_sigma: float
     max_fixed_keyframes: int
+    depth_check: bool  # measure depth and pixel errors after each solve (results.yaml)
 
 
 @dataclass
@@ -316,6 +317,17 @@ class RevisitConfig:  # slam/revisit.py; replaces ReuseConfig when on (only one 
 
 
 @dataclass
+class ShareConfig:  # Tracker._share_by_position; replaces reuse and neighbour point sharing
+    enabled: bool
+    search_px: float
+    max_angle_deg: float
+    max_hamming: int
+    depth_agree: float
+    old_after: int
+    min_old_points: int
+
+
+@dataclass
 class MapConfig:
     enabled: bool
     settle_after: int
@@ -345,6 +357,7 @@ class SlamConfig:
     ba: LocalBAConfig
     reuse: ReuseConfig
     revisit: RevisitConfig
+    share: ShareConfig
     map: MapConfig
 
 

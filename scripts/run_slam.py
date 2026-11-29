@@ -171,6 +171,22 @@ if slam_config.ba.enabled and slam_config.reuse.enabled:  # coming back to mappe
         if reuse_stats["correction_cm"]
         else 0.0,
     }
+# How many keyframes see each map point, on average: more = more ties for bundle adjustment.
+result["cameras_per_point_mean"] = (
+    float(np.mean([len(point.sightings) for point in tracker.map.points.values()]))
+    if tracker.map.points
+    else 0.0
+)
+if slam_config.share.enabled:  # sharing points by position (slam.share)
+    share_stats = tracker.share_stats
+    result["share"] = {
+        **share_stats,
+        "attached_old_per_keyframe": share_stats["attached_old"] / len(keyframe_indices),
+        "attached_recent_per_keyframe": share_stats["attached_recent"] / len(keyframe_indices),
+    }
+if tracker.bundle_adjustment is not None and slam_config.ba.depth_check:
+    # per distance band: depth / pixel errors after each solve vs the noise the model assumes
+    result["ba_depth_check"] = tracker.bundle_adjustment.depth_check_summary()
 if tracker.revisit is not None:  # revisit search through the voxel map (slam.revisit)
     revisit_stats = tracker.revisit.stats
     result["revisit"] = {
@@ -303,6 +319,10 @@ if bundle_adjustment_runs:
     print("bundle adjustment:", result["ba"])
 if "reuse" in result:
     print("map reuse:", result["reuse"])
+if "share" in result:
+    print("share:", result["share"])
+if "ba_depth_check" in result:
+    print("depth check:", result["ba_depth_check"])
 if "revisit" in result:
     print("revisits:", {key: value for key, value in result["revisit"].items() if key != "events"})
 if "map" in result:

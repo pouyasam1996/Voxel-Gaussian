@@ -42,6 +42,8 @@ from voxel_gaussian.slam.timing import StageTimer
 # Noise of an anchor (a keyframe held fixed): 1e-6 in every direction, i.e. a spring so stiff
 # the solver effectively can't move that pose.
 FIXED_POSE_NOISE = gtsam.noiseModel.Isotropic.Sigma(6, 1e-6)
+# ba.depth_check: what is summed per distance band (count, then squared errors and sigmas)
+DEPTH_CHECK_SUMS = ["count", "depth_error2", "depth_sigma2", "pixel_error2", "pixel_sigma2"]
 
 
 def _symmetric_with_floor(information: np.ndarray) -> np.ndarray:
@@ -65,6 +67,10 @@ class LocalBA:
     ):
         self.config = config
         self.timer = timer or StageTimer()  # stages "keyframe.ba.*" (see timing.py)
+        self.intrinsics = intrinsics
+        # ba.depth_check: per distance band, sums of squared errors (see _depth_check)
+        self.depth_bands = [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0), (3.0, 4.0)]
+        self.depth_sums = [dict.fromkeys(DEPTH_CHECK_SUMS, 0.0) for _ in self.depth_bands]
         # The virtual stereo camera: the real camera plus a second one `baseline` metres to the
         # right. GTSAM's stereo factors use it to turn depth into a second pixel (u_R).
         self.stereo_calibration = gtsam.Cal3_S2Stereo(
@@ -251,6 +257,9 @@ class LocalBA:
             if not outliers and not rejected:  # nothing removed: a second solve would be the same
                 break
 
+        if config.depth_check:  # measurement only, outside the timed stages
+            self._depth_check(slam_map, sightings, result)
+
         with timer("keyframe.ba.write_back"):
             # 5. Write the result back: new poses for the free keyframes, new point positions.
             for keyframe_id in free:
@@ -276,6 +285,72 @@ class LocalBA:
             "moved": list(free),  # keyframes given new poses: the mapper checks only these
             "ms": (time.perf_counter() - start_time) * 1000,
         }
+
+    def _depth_check(self, slam_map: Map, sightings: list, result) -> None:
+        """Add this solve's errors to the per-distance sums (ba.depth_check).
+
+        For every sighting still in the map after the last solve: predicted minus measured
+        depth, and predicted minus measured pixel (u and v), next to the noise the model
+        assumes. The model writes depth as a virtual pixel u_R = u - fx b / d with the pixel
+        noise sigma_px, so it assumes a depth noise of sigma_px * d^2 / (fx b): small up close,
+        growing with the square of the distance. A sighting is counted again by each solve that
+        includes it, so the sums weigh long-lived sightings more.
+        """
+        intrinsics, focal_times_baseline = self.intrinsics, self.focal_times_baseline
+        poses: dict[int, np.ndarray] = {}  # world -> camera per keyframe, read once
+        for factor, point_id, keyframe_id, pyramid_level in sightings:
+            point = slam_map.points.get(point_id)
+            if point is None or keyframe_id not in point.sightings:  # removed as an outlier
+                continue
+            if keyframe_id not in poses:
+                poses[keyframe_id] = np.linalg.inv(result.atPose3(pose_key(keyframe_id)).matrix())
+            world_to_camera = poses[keyframe_id]
+            position = np.asarray(result.atPoint3(point_key(point_id))).ravel()
+            x, y, z = world_to_camera[:3, :3] @ position + world_to_camera[:3, 3]
+            if z <= 1e-6:
+                continue
+            measured = factor.measured()
+            measured_depth = focal_times_baseline / (measured.uL() - measured.uR())
+            band = next(
+                (
+                    k
+                    for k, (low, high) in enumerate(self.depth_bands)
+                    if low <= measured_depth < high
+                ),
+                None,
+            )
+            if band is None:
+                continue
+            pixel_sigma = self.pixel_sigma(pyramid_level)
+            pixel_error = np.array(
+                [
+                    intrinsics.fx * x / z + intrinsics.cx - measured.uL(),
+                    intrinsics.fy * y / z + intrinsics.cy - measured.v(),
+                ]
+            )
+            sums = self.depth_sums[band]
+            sums["count"] += 1
+            sums["depth_error2"] += (z - measured_depth) ** 2
+            sums["depth_sigma2"] += (pixel_sigma * measured_depth**2 / focal_times_baseline) ** 2
+            sums["pixel_error2"] += float(pixel_error @ pixel_error) / 2  # per direction (u, v)
+            sums["pixel_sigma2"] += pixel_sigma**2
+
+    def depth_check_summary(self) -> dict:
+        """Per distance band: sightings, RMS depth error and the RMS depth noise the model
+        assumes (mm), RMS pixel error and the assumed pixel noise (px). For results.yaml."""
+        summary = {}
+        for (low, high), sums in zip(self.depth_bands, self.depth_sums, strict=True):
+            count = sums["count"]
+            if count == 0:
+                continue
+            summary[f"{low:.0f}-{high:.0f} m"] = {
+                "sightings": int(count),
+                "depth_rms_mm": float(np.sqrt(sums["depth_error2"] / count) * 1000),
+                "depth_assumed_mm": float(np.sqrt(sums["depth_sigma2"] / count) * 1000),
+                "pixel_rms_px": float(np.sqrt(sums["pixel_error2"] / count)),
+                "pixel_assumed_px": float(np.sqrt(sums["pixel_sigma2"] / count)),
+            }
+        return summary
 
     def _build(
         self, slam_map: Map, keyframe_ids: list[int], fixed: list[int], point_ids: list[int]
