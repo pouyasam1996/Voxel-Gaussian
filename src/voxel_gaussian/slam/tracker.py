@@ -217,6 +217,12 @@ class Tracker:
         if camera_to_world is None:
             self._record(predicted_pose, TrackingStatus.LOST)
             self.lost_streak += 1
+            # Stop repeating the last motion: each lost frame is recorded at its prediction,
+            # so the guess would otherwise keep sliding along a straight line for as long as
+            # tracking stays lost. Hold still at this frame's pose instead.
+            # Note for milestone 6.5 (relocalization removed): recovery after a long lost
+            # stretch then depends on the max_jump check around this held pose; re-check it.
+            self.previous_to_current_motion = np.eye(4)
             return TrackingStatus.LOST, False
 
         # --- Success: update the state used to track the next frame.
