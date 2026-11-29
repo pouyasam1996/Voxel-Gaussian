@@ -38,11 +38,17 @@ from voxel_gaussian.common.config import LocalBAConfig
 from voxel_gaussian.slam.keyframe import Map
 from voxel_gaussian.slam.schema import Keyframe
 
+# Noise of an anchor (a keyframe held fixed): 1e-6 in every direction, i.e. a spring so stiff
+# the solver effectively can't move that pose.
 FIXED_POSE_NOISE = gtsam.noiseModel.Isotropic.Sigma(6, 1e-6)
 
 
 def _symmetric_with_floor(information: np.ndarray) -> np.ndarray:
     """Make an information matrix exactly symmetric, with a tiny floor on every direction."""
+    # Rounding (and the A^T info A products) can leave it very slightly asymmetric, while an
+    # information matrix must be symmetric. The floor (a millionth of the average stiffness) keeps a direction the
+    # alignment didn't constrain at all from having zero stiffness, which would make the
+    # matrix impossible to invert.
     return 0.5 * (information + information.T) + 1e-6 * np.mean(np.diag(information)) * np.eye(6)
 
 
@@ -51,23 +57,33 @@ class LocalBA:
 
     def __init__(self, intrinsics: Intrinsics, config: LocalBAConfig, scale_factor: float):
         self.config = config
+        # The virtual stereo camera: the real camera plus a second one `baseline` metres to the
+        # right. GTSAM's stereo factors use it to turn depth into a second pixel (u_R).
         self.stereo_calibration = gtsam.Cal3_S2Stereo(
             intrinsics.fx, intrinsics.fy, 0.0, intrinsics.cx, intrinsics.cy, config.baseline
         )
+        # fx * b: divide by depth to get the disparity u - u_R, in pixels.
         self.focal_times_baseline = intrinsics.fx * config.baseline
+        # ORB pyramid scale (1.2): each level down the pyramid, the image is this much smaller.
         self.scale_factor = scale_factor
+        # Huber loss: quadratic up to sqrt(chi2) noise units, linear beyond, so outliers pull less.
         self.huber = gtsam.noiseModel.mEstimator.Huber.Create(np.sqrt(config.chi2))
         self.noise_by_level: dict[int, object] = {}  # robust noise model per pyramid level
+        # The dense-link factors of the last graph built, kept to report how well they fit.
         self._link_factors: list = []
 
     def pixel_sigma(self, pyramid_level: int) -> float:
         """Pixel noise of a feature found at a pyramid level (scale_factor^level)."""
+        # A feature found on a smaller image covers more original pixels, so it is less precise.
         return self.scale_factor**pyramid_level
 
     def _sighting_noise(self, pyramid_level: int):
         """Robust (Huber) 3D stereo noise model for a pyramid level, cached."""
+        # There are only a handful of levels but thousands of sightings: build each model once.
         if pyramid_level not in self.noise_by_level:
+            # Same noise on all three measured numbers (u, u_R, v) ...
             gaussian = gtsam.noiseModel.Isotropic.Sigma(3, self.pixel_sigma(pyramid_level))
+            # ... wrapped in the Huber loss so wrong matches can't dominate.
             self.noise_by_level[pyramid_level] = gtsam.noiseModel.Robust.Create(
                 self.huber, gaussian
             )
@@ -75,11 +91,14 @@ class LocalBA:
 
     def _link_noise(self, relative_pose: np.ndarray, information: np.ndarray):
         """Open3D's information matrix -> GTSAM noise model (rescaled, frame changed)."""
-        # mean of the translation block = number of matched pixels
+        # Both use the order (rotation x, y, z, translation x, y, z). Open3D adds 1 per matched
+        # pixel to each translation diagonal entry, so their mean = number of matched pixels.
         matched_pixels = np.mean(np.diag(information)[3:])
-        if matched_pixels <= 0:
+        if matched_pixels <= 0:  # nothing matched: the link says nothing
             return None
+        # Rescale: same shape, but a typical translation error is now dense_link_sigma.
         information = information / (matched_pixels * self.config.dense_link_sigma**2)
+        # Change frame: Open3D's error is in the older keyframe's axes, GTSAM's in the newer's.
         adjoint = gtsam.Pose3(relative_pose).AdjointMap()
         information = adjoint.T @ information @ adjoint
         return gtsam.noiseModel.Gaussian.Information(_symmetric_with_floor(information))
@@ -94,14 +113,18 @@ class LocalBA:
         Rescaled like the dense links: shape from ICP, overall stiffness from `sigma`.
         """
         information, pivot, sigma = map_link["information"], map_link["pivot"], map_link["sigma"]
-        scale = np.mean(np.diag(information)[3:])
-        if scale <= 0:
+        # Average translation stiffness: divided out below, like matched_pixels for the links.
+        translation_stiffness = np.mean(np.diag(information)[3:])
+        if translation_stiffness <= 0:  # the alignment pinned nothing
             return None
-        information = information / (scale * sigma**2)
+        information = information / (translation_stiffness * sigma**2)
+        # A1: move the pivot from the scan's centre c to the origin. -[c]x is the matrix that
+        # computes -(c x turn), the extra shift a turn around c adds compared to the origin.
         pivot_change = np.eye(6)
         pivot_change[3:, :3] = -np.array(
             [[0, -pivot[2], pivot[1]], [pivot[2], 0, -pivot[0]], [-pivot[1], pivot[0], 0]]
         )
+        # A = A1 Ad: then world axes -> the camera's own axes.
         transform = pivot_change @ gtsam.Pose3(map_link["camera_to_world"]).AdjointMap()
         information = transform.T @ information @ transform
         return gtsam.noiseModel.Gaussian.Information(_symmetric_with_floor(information))
@@ -118,12 +141,18 @@ class LocalBA:
         alignment to the voxel map (a pull towards that pose, stiff where the surface pins it)."""
         start_time = time.perf_counter()
         config = self.config
+
+        # 1. The window: the new keyframe, the old ones we came back to, then the keyframes
+        # sharing the most points with it. Stop when the window is full, or when the
+        # neighbours (sorted most shared first) share too few points to be worth including.
         window = [keyframe.id, *[i for i in include if i != keyframe.id]]
         for neighbour_id, shared_points in slam_map.covisible(keyframe):
             if len(window) >= config.window or shared_points < config.min_shared_points:
                 break
             if neighbour_id not in window:
                 window.append(neighbour_id)
+
+        # 2. The points: every map point seen by a keyframe of the window (-1 = no point).
         point_ids = sorted(
             {
                 int(point_id)
@@ -132,6 +161,9 @@ class LocalBA:
                 if point_id >= 0
             }
         )
+
+        # 3. The anchors. Keyframes outside the window that also see these points keep the
+        # points (and through them the window) where the rest of the map has them.
         shared_count: dict[int, int] = {}  # other keyframes seeing these points: how many each
         for point_id in point_ids:
             for keyframe_id in slam_map.points[point_id].sightings:
@@ -140,21 +172,30 @@ class LocalBA:
         # anchors: the keyframes outside the window sharing the most points (capped for speed)
         most_shared = sorted(shared_count, key=lambda keyframe_id: -shared_count[keyframe_id])
         fixed = sorted(most_shared[: config.max_fixed_keyframes])
+        # Keyframe 0 defines the world frame, so it never moves. With no outside anchor, fix the
+        # oldest keyframe of the window instead, otherwise the whole window could slide freely.
         if 0 in window or not fixed:  # anchor: keyframe 0, or else the oldest in the window
             fixed.append(0 if 0 in window else min(window))
+        # The keyframes whose poses the solver may actually change.
         free = [keyframe_id for keyframe_id in window if keyframe_id not in fixed]
-        if not free:
+        if not free:  # everything is anchored: nothing to optimise
             return {}
 
+        # Map alignments only matter for keyframes that can move.
         map_links = {
             keyframe_id: link
             for keyframe_id, link in (map_links or {}).items()
             if keyframe_id in free
         }
+
+        # 4. Solve. If the first solve finds bad sightings or map alignments, remove them and
+        # solve once more (the graph is rebuilt from the map without them).
         removed_sightings, dropped_map_links = 0, 0
         for _ in range(2):  # solve, drop outliers, solve again
+            # Everything that becomes a pose variable: the window plus its anchors.
             members = sorted(set(window) | set(fixed))
             graph, initial_values, sightings = self._build(slam_map, members, fixed, point_ids)
+            # Each map alignment pulls its keyframe towards the pose ICP found for it.
             map_factors = {}
             for keyframe_id, link in map_links.items():
                 noise = self._map_noise(link)
@@ -166,6 +207,9 @@ class LocalBA:
             parameters = gtsam.LevenbergMarquardtParams()
             parameters.setMaxIterations(config.iterations)
             result = gtsam.LevenbergMarquardtOptimizer(graph, initial_values, parameters).optimize()
+
+            # Outlier sightings: error in noise units (squared) above chi2. unwhitenedError is
+            # the raw pixel gap (no Huber), so it measures how wrong the sighting really is.
             outliers = []
             for factor, point_id, keyframe_id, pyramid_level in sightings:
                 error = factor.unwhitenedError(result) / self.pixel_sigma(pyramid_level)
@@ -174,8 +218,10 @@ class LocalBA:
             for point_id, keyframe_id in outliers:
                 slam_map.forget(point_id, keyframe_id)
             removed_sightings += len(outliers)
+            # forget deletes a point once nobody sees it: leave those out of the next solve.
             point_ids = [point_id for point_id in point_ids if point_id in slam_map.points]
             # a map alignment the rest disagrees with (95% limit for 6 numbers) is dropped
+            # (GTSAM's error() is half the squared weighted error, hence the 2)
             rejected = [
                 keyframe_id
                 for keyframe_id, factor in map_factors.items()
@@ -184,9 +230,10 @@ class LocalBA:
             for keyframe_id in rejected:
                 del map_links[keyframe_id]
             dropped_map_links += len(rejected)
-            if not outliers and not rejected:
+            if not outliers and not rejected:  # nothing removed: a second solve would be the same
                 break
 
+        # 5. Write the result back: new poses for the free keyframes, new point positions.
         for keyframe_id in free:
             slam_map.keyframes[keyframe_id].camera_to_world = result.atPose3(
                 pose_key(keyframe_id)
@@ -195,16 +242,18 @@ class LocalBA:
             slam_map.points[point_id].position = np.asarray(
                 result.atPoint3(point_key(point_id))
             ).ravel()
+
+        # Statistics for the logs and results.yaml.
         # weighted error of each dense link: ~6 if dense_link_sigma is right
         link_chi2 = [2 * factor.error(result) for factor in self._link_factors]
         return {
-            "window": len(free),
-            "fixed": len(fixed),
+            "window": len(free),  # keyframes optimised
+            "fixed": len(fixed),  # anchors
             "points": len(point_ids),
-            "removed": removed_sightings,
+            "removed": removed_sightings,  # outlier sightings forgotten
             "link_chi2": float(np.mean(link_chi2)) if link_chi2 else float("nan"),
-            "map_links": len(map_links),
-            "map_dropped": dropped_map_links,
+            "map_links": len(map_links),  # map alignments used
+            "map_dropped": dropped_map_links,  # map alignments rejected
             "ms": (time.perf_counter() - start_time) * 1000,
         }
 
@@ -217,22 +266,28 @@ class LocalBA:
         id, pyramid level), used afterwards to find and drop outliers.
         """
         graph, initial_values, sightings = gtsam.NonlinearFactorGraph(), gtsam.Values(), []
+
+        # Poses: start from the current map; anchors also get a stiff prior holding them there.
         for keyframe_id in keyframe_ids:
             pose = gtsam.Pose3(slam_map.keyframes[keyframe_id].camera_to_world)
             initial_values.insert(pose_key(keyframe_id), pose)
             if keyframe_id in fixed:
                 graph.add(gtsam.PriorFactorPose3(pose_key(keyframe_id), pose, FIXED_POSE_NOISE))
+
+        # Points: start from the current map, plus one stereo factor per sighting by a member.
         members = set(keyframe_ids)
         for point_id in point_ids:
             point = slam_map.points[point_id]
             initial_values.insert(point_key(point_id), point.position)
             for keyframe_id, feature_index in point.sightings.items():
-                if keyframe_id not in members:
+                if keyframe_id not in members:  # keyframe isn't in this solve: no pose for it
                     continue
                 features = slam_map.keyframes[keyframe_id].features
                 u, v = features.pixels[feature_index]
                 depth = features.depth[feature_index]
                 pyramid_level = int(features.pyramid_level[feature_index])
+                # Measurement (u, u_R, v): u_R = u - fx * b / depth is where the virtual right
+                # camera would see the point.
                 factor = gtsam.GenericStereoFactor3D(
                     gtsam.StereoPoint2(u, u - self.focal_times_baseline / depth, v),
                     self._sighting_noise(pyramid_level),
@@ -242,6 +297,9 @@ class LocalBA:
                 )
                 graph.add(factor)
                 sightings.append((factor, point_id, keyframe_id, pyramid_level))
+
+        # Dense links between consecutive keyframes, if enabled. Only links with both ends in
+        # this solve, and not both anchored (a spring between two fixed poses changes nothing).
         self._link_factors = []
         if self.config.dense_links:
             for (older_id, newer_id), (relative_pose, information) in slam_map.links.items():
