@@ -104,6 +104,7 @@ def solve_pnp(
     max_reprojection_px: float,
     min_inliers: int,
     world_to_camera_guess: np.ndarray | None = None,
+    rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """Camera pose (world -> camera) that projects the 3D world_points onto `pixels`.
 
@@ -111,10 +112,17 @@ def solve_pnp(
     (within max_reprojection_px), so wrong matches are ignored; then refine on the agreeing
     matches (Levenberg-Marquardt). A guess (e.g. constant velocity) is used as the starting
     pose. Returns (world_to_camera or None, indices of the inliers).
+
+    OpenCV's RANSAC makes its own random generator with a fixed seed on every call, so the
+    same matches always give the same subsets. With `rng`, the matches are shuffled first:
+    the subsets then depend on the seed. Inlier indices are mapped back to the original
+    order and sorted, so the refinement sees the matches in the same order as without rng.
     """
     failure = (None, np.zeros(0, int))
     if len(world_points) < max(min_inliers, 6):  # too few matches to trust any pose
         return failure
+    # Order in which RANSAC sees the matches: natural order, or shuffled with the seed.
+    order = np.arange(len(world_points)) if rng is None else rng.permutation(len(world_points))
     camera_matrix = intrinsics.matrix()  # 3x3 K
     # OpenCV describes a pose as a rotation vector (axis * angle) plus a translation.
     guess_arguments = {}
@@ -127,12 +135,15 @@ def solve_pnp(
         }
     # 1. RANSAC: which matches agree on one pose (the inliers)?
     found, rotation_vector, translation_vector, inlier_rows = cv2.solvePnPRansac(
-        world_points, pixels, camera_matrix, None, iterationsCount=100,
+        world_points[order], pixels[order], camera_matrix, None, iterationsCount=100,
         reprojectionError=max_reprojection_px, confidence=0.999, **guess_arguments,
     )  # fmt: skip
     if not found or inlier_rows is None or len(inlier_rows) < min_inliers:
         return failure
-    inlier_indices = inlier_rows[:, 0]  # OpenCV returns an (N, 1) column
+    # OpenCV returns an (N, 1) column of rows in the shuffled order: map them back to the
+    # caller's indices, ascending (OpenCV already returns them ascending, so without rng
+    # this changes nothing).
+    inlier_indices = np.sort(order[inlier_rows[:, 0]])
     # 2. Refine the pose on the inliers only (minimizes their reprojection error).
     rotation_vector, translation_vector = cv2.solvePnPRefineLM(
         world_points[inlier_indices], pixels[inlier_indices], camera_matrix, None,

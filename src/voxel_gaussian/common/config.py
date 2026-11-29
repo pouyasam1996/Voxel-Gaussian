@@ -322,6 +322,7 @@ class SlamConfig:
     max_width: int
     frame_step: int
     max_frames: int | None
+    seed: int | None  # shuffles matches before RANSAC; null = natural order (see base.yaml)
     depth_max: float
     dense: DenseOdometryConfig
     orb: OrbOdometryConfig

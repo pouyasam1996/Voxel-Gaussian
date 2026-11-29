@@ -53,6 +53,19 @@ from voxel_gaussian.slam.schema import (
     Keyframe,
     TrackingStatus,
 )
+from voxel_gaussian.slam.timing import StageTimer
+
+
+def _device_sync(device):
+    """Function that waits for queued GPU work on `device` (None on the CPU)."""
+    import torch
+
+    device_type = torch.device(device).type
+    if device_type == "cuda":
+        return torch.cuda.synchronize
+    if device_type == "mps":
+        return torch.mps.synchronize
+    return None
 
 
 class Tracker:
@@ -66,6 +79,10 @@ class Tracker:
         device="cpu",
     ):
         self.intrinsics, self.config, self.tracker_config = intrinsics, config, config.tracker
+        # Time per stage (results.yaml "timing"); waits for the voxel map's GPU, if any.
+        self.timer = StageTimer(_device_sync(device) if config.map.enabled else None)
+        # Shuffles matches before RANSAC when slam.seed is set (see features.solve_pnp).
+        self.rng = None if config.seed is None else np.random.default_rng(config.seed)
 
         # --- The building blocks
         self.extract_features = OrbExtractor(
@@ -79,9 +96,13 @@ class Tracker:
         if config.ba.enabled:
             from voxel_gaussian.slam.local_ba import LocalBA  # needs gtsam
 
-            self.bundle_adjustment = LocalBA(intrinsics, config.ba, config.orb.scale_factor)
+            self.bundle_adjustment = LocalBA(
+                intrinsics, config.ba, config.orb.scale_factor, self.timer
+            )
         self.mapper = (
-            Mapper(intrinsics, tsdf, config.map, device) if config.map.enabled and tsdf else None
+            Mapper(intrinsics, tsdf, config.map, device, self.timer)
+            if config.map.enabled and tsdf
+            else None
         )
 
         # --- Tracking state, updated by every frame
@@ -98,6 +119,7 @@ class Tracker:
         self.keyframe_ms: list[float] = []  # time spent making each keyframe
         self.dense_links = [0, 0]  # keyframe-to-keyframe dense links: succeeded, failed
         self.reuse = {"tried": 0, "accepted": 0, "merged": 0, "correction_cm": []}
+        self.finish_ms = 0.0  # final fusion after the last frame (outside process())
 
     # ------------------------------------------------------------------ results
 
@@ -126,7 +148,8 @@ class Tracker:
         to keyframe and retry features -> relocalize against every keyframe -> lost.
         """
         frame_index = len(self.frames)  # this frame's position in the run
-        features = self.extract_features(color, depth)
+        with self.timer("frame.extract"):
+            features = self.extract_features(color, depth)
 
         # --- First frame: it defines the world origin and becomes keyframe 0.
         if self.current_keyframe is None:
@@ -149,7 +172,8 @@ class Tracker:
         # It gives a pose but no feature matches: matched_points and inliers keep the
         # empty values of the failed attempt 1.
         if camera_to_world is None:
-            camera_to_world = self._track_dense(color, depth, predicted_pose)
+            with self.timer("frame.dense"):
+                camera_to_world = self._track_dense(color, depth, predicted_pose)
             status = TrackingStatus.DENSE
 
         # --- Attempt 3: the current keyframe has probably drifted out of view.
@@ -172,15 +196,18 @@ class Tracker:
             )
             # the previous frame's pose may have moved with it too
             previous_pose = self._pose(frame_index - 1)
-            camera_to_world, matched_points, inliers = self._track_pnp(
-                self.current_keyframe, features, predicted_pose
-            )
+            # timed: the retry only (the keyframe built by _promote is timed as "keyframe")
+            with self.timer("frame.promoted"):
+                camera_to_world, matched_points, inliers = self._track_pnp(
+                    self.current_keyframe, features, predicted_pose, "frame.promoted"
+                )
             status = TrackingStatus.PROMOTED
 
         # --- Attempt 4: relocalize. Try every keyframe without a prediction; if one
         # works, it becomes the current keyframe.
         if camera_to_world is None:
-            camera_to_world, matched_points, inliers = self._relocalize(features)
+            with self.timer("frame.relocalize"):
+                camera_to_world, matched_points, inliers = self._relocalize(features)
             status = TrackingStatus.RELOCALIZED
 
         # --- Everything failed: keep the predicted pose so the trajectory has no gap,
@@ -263,41 +290,51 @@ class Tracker:
             and angle < self.tracker_config.max_jump_rotation_deg
         )
 
-    def _track_pnp(self, keyframe: Keyframe, features: Features, predicted_pose: np.ndarray | None):
+    def _track_pnp(
+        self,
+        keyframe: Keyframe,
+        features: Features,
+        predicted_pose: np.ndarray | None,
+        timing: str = "frame",
+    ):
         """Pose from matches with keyframe's map points.
 
         Returns (camera_to_world, matched_points, inlier count) or (None, [], 0).
-        Without a prediction (relocalization) there is no starting guess and no jump check."""
+        Without a prediction (relocalization) there is no starting guess and no jump check.
+        timing: prefix of this call's stage names, so fallbacks are not counted as attempt 1."""
         orb_config = self.config.orb
         # 1. Match this frame's descriptors with the keyframe features that have a map point
         # (only those have a known 3D position).
-        has_point = np.flatnonzero(keyframe.point_ids >= 0)
-        frame_indices, keyframe_indices = match(
-            features.descriptors, keyframe.features.descriptors[has_point], orb_config.ratio
-        )
-        point_ids = keyframe.point_ids[has_point[keyframe_indices]]
-        world_points = np.array(
-            [self.map.points[point_id].position for point_id in point_ids]
-        ).reshape(-1, 3)
+        with self.timer(f"{timing}.match"):
+            has_point = np.flatnonzero(keyframe.point_ids >= 0)
+            frame_indices, keyframe_indices = match(
+                features.descriptors, keyframe.features.descriptors[has_point], orb_config.ratio
+            )
+            point_ids = keyframe.point_ids[has_point[keyframe_indices]]
+            world_points = np.array(
+                [self.map.points[point_id].position for point_id in point_ids]
+            ).reshape(-1, 3)
 
         # 2. Pose from the 2D-3D matches (RANSAC ignores wrong matches), starting from the
         # prediction. The solver works with world -> camera, the inverse of our poses.
-        guess = None if predicted_pose is None else np.linalg.inv(predicted_pose)
-        world_to_camera, inlier_indices = solve_pnp(
-            world_points, features.pixels[frame_indices], self.intrinsics,
-            orb_config.ransac_px, orb_config.min_inliers, guess,
-        )  # fmt: skip
+        with self.timer(f"{timing}.pose_solve"):
+            guess = None if predicted_pose is None else np.linalg.inv(predicted_pose)
+            world_to_camera, inlier_indices = solve_pnp(
+                world_points, features.pixels[frame_indices], self.intrinsics,
+                orb_config.ransac_px, orb_config.min_inliers, guess, self.rng,
+            )  # fmt: skip
         if world_to_camera is None:
             return None, [], 0
 
         # 3. Optional refinement that also uses each feature's measured depth, not only its
         # pixel position (the same measurement bundle adjustment uses).
         if self.tracker_config.refine_with_depth:
-            world_to_camera = refine_pose_with_depth(
-                world_to_camera, world_points[inlier_indices],
-                features.subset(frame_indices[inlier_indices]), self.intrinsics,
-                self.config.ba.baseline, orb_config.scale_factor, self.config.ba.chi2,
-            )  # fmt: skip
+            with self.timer(f"{timing}.depth_refine"):
+                world_to_camera = refine_pose_with_depth(
+                    world_to_camera, world_points[inlier_indices],
+                    features.subset(frame_indices[inlier_indices]), self.intrinsics,
+                    self.config.ba.baseline, orb_config.scale_factor, self.config.ba.chi2,
+                )  # fmt: skip
         camera_to_world = np.linalg.inv(world_to_camera)
 
         # 4. Reject a pose that jumped too far from the prediction.
@@ -342,7 +379,9 @@ class Tracker:
         )
         best_pose, best_matches, best_inliers, best_keyframe = None, [], 0, None
         for keyframe in self.map.keyframes:
-            camera_to_world, matched_points, inliers = self._track_pnp(keyframe, features, None)
+            camera_to_world, matched_points, inliers = self._track_pnp(
+                keyframe, features, None, "frame.relocalize"
+            )
             # No prediction to check against, so demand twice the usual inliers, and only
             # keep a keyframe that beats the best one so far.
             if (
@@ -384,41 +423,49 @@ class Tracker:
     # ------------------------------------------------------------------ per keyframe
 
     def _new_keyframe(self, candidate: Candidate) -> None:
+        """Turn a tracked frame into a keyframe (timed as the "keyframe" stage)."""
+        with self.timer("keyframe"):
+            self._build_keyframe(candidate)
+
+    def _build_keyframe(self, candidate: Candidate) -> None:
         """Turn a tracked frame into a keyframe: dense link, map points, BA, fusion."""
         start_time = time.perf_counter()
+        timer = self.timer
 
         # --- Build the keyframe. Only features with usable depth are kept (a map point
         # needs a 3D position), so feature indices shift: remember old -> new (-1 = dropped).
-        has_depth = candidate.features.depth > 0
-        index_in_keyframe = -np.ones(len(has_depth), int)  # frame feature -> keyframe feature
-        index_in_keyframe[has_depth] = np.arange(has_depth.sum())
-        keyframe = Keyframe(
-            id=len(self.map.keyframes),
-            frame=candidate.index,
-            camera_to_world=candidate.camera_to_world.copy(),
-            features=candidate.features.subset(has_depth),
-            point_ids=-np.ones(int(has_depth.sum()), int),
-            rgbd=self.dense_odometry.rgbd(candidate.color, candidate.depth),
-            color=candidate.color,
-            depth=candidate.depth,
-        )
+        with timer("keyframe.build"):
+            has_depth = candidate.features.depth > 0
+            index_in_keyframe = -np.ones(len(has_depth), int)  # frame feature -> keyframe feature
+            index_in_keyframe[has_depth] = np.arange(has_depth.sum())
+            keyframe = Keyframe(
+                id=len(self.map.keyframes),
+                frame=candidate.index,
+                camera_to_world=candidate.camera_to_world.copy(),
+                features=candidate.features.subset(has_depth),
+                point_ids=-np.ones(int(has_depth.sum()), int),
+                rgbd=self.dense_odometry.rgbd(candidate.color, candidate.depth),
+                color=candidate.color,
+                depth=candidate.depth,
+            )
         # --- Dense link to the previous keyframe: a precise motion (more iterations than
         # tracking) that also sets the new keyframe's pose. Bundle adjustment uses it as a
         # spring between the two keyframes. Rejected if it jumped too far from the tracked pose.
         previous = self.current_keyframe
         if previous is not None:
-            success, relative_pose, information = self.dense_odometry.align(
-                keyframe.rgbd, previous.rgbd,
-                np.linalg.inv(previous.camera_to_world) @ candidate.camera_to_world,
-                self.tracker_config.keyframe_dense_iterations,
-            )  # fmt: skip
-            linked_pose = previous.camera_to_world @ relative_pose
-            if success and self._plausible(linked_pose, candidate.camera_to_world):
-                keyframe.camera_to_world = linked_pose
-                self.map.links[(previous.id, keyframe.id)] = (relative_pose, information)
-                self.dense_links[0] += 1
-            else:
-                self.dense_links[1] += 1
+            with timer("keyframe.dense_link"):
+                success, relative_pose, information = self.dense_odometry.align(
+                    keyframe.rgbd, previous.rgbd,
+                    np.linalg.inv(previous.camera_to_world) @ candidate.camera_to_world,
+                    self.tracker_config.keyframe_dense_iterations,
+                )  # fmt: skip
+                linked_pose = previous.camera_to_world @ relative_pose
+                if success and self._plausible(linked_pose, candidate.camera_to_world):
+                    keyframe.camera_to_world = linked_pose
+                    self.map.links[(previous.id, keyframe.id)] = (relative_pose, information)
+                    self.dense_links[0] += 1
+                else:
+                    self.dense_links[1] += 1
         self.map.keyframes.append(keyframe)
 
         # --- Give each feature a map point: reuse existing points wherever possible (shared
@@ -428,40 +475,46 @@ class Tracker:
         # then keeps only its own points (steps 1-3 need bundle adjustment).
         revisited = []
         if self.bundle_adjustment is not None:
-            # 1. sightings found while tracking: same points again (skip features dropped
-            # for lacking depth, and points deleted since as outliers)
-            for frame_feature, point_id in candidate.matched_points:
-                point = self.map.points.get(point_id)
-                keyframe_feature = index_in_keyframe[frame_feature]
-                if (
-                    keyframe_feature >= 0
-                    and point is not None
-                    and keyframe.id not in point.sightings
-                ):
-                    self.map.observe(point_id, keyframe, int(keyframe_feature))
-            # 2. more shared points from the neighbouring keyframes: the previous one, then
-            # those sharing most points with it, up to the bundle adjustment window
-            if previous is not None:
-                neighbours = [previous.id] + [
-                    neighbour_id
-                    for neighbour_id, _ in self.map.covisible(previous)
-                    if neighbour_id != keyframe.id
-                ]
-                for neighbour_id in neighbours[: self.config.ba.window]:
-                    self._fuse_points(keyframe, self.map.keyframes[neighbour_id])
+            with timer("keyframe.point_sharing"):
+                # 1. sightings found while tracking: same points again (skip features dropped
+                # for lacking depth, and points deleted since as outliers)
+                for frame_feature, point_id in candidate.matched_points:
+                    point = self.map.points.get(point_id)
+                    keyframe_feature = index_in_keyframe[frame_feature]
+                    if (
+                        keyframe_feature >= 0
+                        and point is not None
+                        and keyframe.id not in point.sightings
+                    ):
+                        self.map.observe(point_id, keyframe, int(keyframe_feature))
+                # 2. more shared points from the neighbouring keyframes: the previous one,
+                # then those sharing most points with it, up to the bundle adjustment window
+                if previous is not None:
+                    neighbours = [previous.id] + [
+                        neighbour_id
+                        for neighbour_id, _ in self.map.covisible(previous)
+                        if neighbour_id != keyframe.id
+                    ]
+                    for neighbour_id in neighbours[: self.config.ba.window]:
+                        self._fuse_points(keyframe, self.map.keyframes[neighbour_id])
             # 3. coming back to an area mapped long ago: reuse (and merge into) its points
             if self.config.reuse.enabled:
-                revisited = self._revisit(keyframe)
+                with timer("keyframe.map_reuse"):
+                    revisited = self._revisit(keyframe)
         # 4. every remaining feature with depth becomes a new point: lift the pixel to 3D
         # with its depth (camera frame), then move it into the world with the keyframe pose
-        rotation, translation = keyframe.camera_to_world[:3, :3], keyframe.camera_to_world[:3, 3]
-        for feature_index in np.flatnonzero(keyframe.point_ids < 0):
-            (u, v) = keyframe.features.pixels[feature_index]
-            depth_value = keyframe.features.depth[feature_index]
-            camera_point = self.intrinsics.backproject(
-                np.array([u]), np.array([v]), np.array([depth_value])
-            )[0]
-            self.map.add_point(rotation @ camera_point + translation, keyframe, int(feature_index))
+        with timer("keyframe.new_points"):
+            rotation = keyframe.camera_to_world[:3, :3]
+            translation = keyframe.camera_to_world[:3, 3]
+            for feature_index in np.flatnonzero(keyframe.point_ids < 0):
+                (u, v) = keyframe.features.pixels[feature_index]
+                depth_value = keyframe.features.depth[feature_index]
+                camera_point = self.intrinsics.backproject(
+                    np.array([u]), np.array([v]), np.array([depth_value])
+                )[0]
+                self.map.add_point(
+                    rotation @ camera_point + translation, keyframe, int(feature_index)
+                )
 
         # 5. align to the settled voxel map: a pull towards where the surface says keyframe is
         # (only useful with bundle adjustment, which is what applies that pull)
@@ -471,7 +524,8 @@ class Tracker:
             and self.bundle_adjustment is not None
             and self.config.map.icp_links
         ):
-            map_link = self.mapper.align(keyframe)
+            with timer("keyframe.voxel_alignment"):
+                map_link = self.mapper.align(keyframe)
             if map_link is not None:
                 map_links[keyframe.id] = map_link
 
@@ -481,18 +535,27 @@ class Tracker:
         # Local bundle adjustment: correct this keyframe, its neighbours and their points
         # together (needs at least two keyframes).
         if self.bundle_adjustment is not None and len(self.map.keyframes) > 1:
-            self.bundle_adjustment_stats.append(
-                self.bundle_adjustment.optimize(self.map, keyframe, revisited, map_links)
-            )
+            with timer("keyframe.ba"):
+                self.bundle_adjustment_stats.append(
+                    self.bundle_adjustment.optimize(self.map, keyframe, revisited, map_links)
+                )
         # 6. fuse keyframes that have settled; re-fuse fused ones that bundle adjustment moved
         if self.mapper is not None:
-            self.mapper.update(self.map, keyframe.id)
+            with timer("keyframe.mapper"):
+                self.mapper.update(self.map, keyframe.id)
         self.keyframe_ms.append((time.perf_counter() - start_time) * 1000)
 
     def finish(self) -> None:
-        """End of the run: fuse the keyframes that were still being optimized."""
+        """End of the run: fuse the keyframes that were still being optimized.
+
+        Not part of the per-stage timing (it runs after the last frame): timed as finish_ms."""
         if self.mapper is not None:
-            self.mapper.finish(self.map)
+            start_time = time.perf_counter()
+            with self.timer.paused():
+                self.mapper.finish(self.map)
+                if self.timer.sync is not None:
+                    self.timer.sync()
+            self.finish_ms = (time.perf_counter() - start_time) * 1000
 
     def _fuse_points(self, keyframe: Keyframe, other: Keyframe) -> None:
         """Features of keyframe that match a map point of `other` by descriptor AND project
@@ -581,7 +644,7 @@ class Tracker:
             world_to_camera, inlier_indices = solve_pnp(
                 world_points, keyframe.features.pixels[feature_indices], self.intrinsics,
                 self.config.orb.ransac_px, reuse_config.min_inliers,
-                np.linalg.inv(keyframe.camera_to_world),
+                np.linalg.inv(keyframe.camera_to_world), self.rng,
             )  # fmt: skip
             if world_to_camera is None:
                 continue

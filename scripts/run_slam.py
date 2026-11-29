@@ -74,12 +74,17 @@ tracker = Tracker(intrinsics, slam_config, config.tsdf, device)
 # Time of ordinary frames only: keyframes are much slower (bundle adjustment, fusion) and
 # are timed separately by the tracker (tracker.keyframe_ms).
 tracking_ms_per_frame = []
+# Time of EVERY frame, keyframes included (whole-run speed). The tracker's stage timer waits
+# for the GPU at the end of each stage, so queued GPU work is inside these times.
+all_frames_ms = []
 for frame_index, frame_number in enumerate(frame_numbers):
     color, depth = image_sequence.read(frame_number, image_downscale)
     start_time = time.perf_counter()
     _, became_keyframe = tracker.process(color, depth)
+    elapsed_ms = (time.perf_counter() - start_time) * 1000
+    all_frames_ms.append(elapsed_ms)
     if not became_keyframe:  # the first frame always becomes a keyframe
-        tracking_ms_per_frame.append((time.perf_counter() - start_time) * 1000)
+        tracking_ms_per_frame.append(elapsed_ms)
     # progress line every 200 frames
     if frame_index % 200 == 0 and frame_index:
         lost_frames = sum(record.status == TrackingStatus.LOST for record in tracker.frames)
@@ -130,6 +135,18 @@ result = {
     else float("nan"),
     "keyframe_ms_median": float(np.median(tracker.keyframe_ms)),
     "dense_links_ok_failed": list(tracker.dense_links),
+    # whole-run speed: all time in tracker.process() / frames, keyframes included, and the
+    # time 95% of frames stay under (the slowest 5% are above it)
+    "seed": slam_config.seed,
+    "ms_per_frame_all": float(np.sum(all_frames_ms) / len(all_frames_ms)),
+    "frame_ms_p95_all": float(np.percentile(all_frames_ms, 95)),
+}
+# Time per stage (src/voxel_gaussian/slam/timing.py): calls, median ms per call, and share of
+# the parent stage's total; "<parent>.unaccounted" = share of the parent no stage covers.
+result["timing"] = {
+    "total_ms": float(np.sum(all_frames_ms)),
+    "finish_ms": tracker.finish_ms,  # final fusion after the last frame, not in the stages
+    "stages": tracker.timer.summary(float(np.sum(all_frames_ms))),
 }
 if slam_config.ba.enabled and slam_config.reuse.enabled:  # coming back to mapped areas
     reuse_stats = tracker.reuse
@@ -235,6 +252,10 @@ print_table(
     ["keyframes", "lost", "ate_rmse_cm", "kf_ate_rmse_cm", "rpe_rot_deg", "frame_ms_median"],
 )
 print(f"keyframe_ms_median {result['keyframe_ms_median']:.0f}")
+print(
+    f"all frames: {result['ms_per_frame_all']:.1f} ms/frame, "
+    f"slowest 5% above {result['frame_ms_p95_all']:.1f} ms (scripts/compare_runs.py for stages)"
+)
 if bundle_adjustment_runs:
     print("bundle adjustment:", result["ba"])
 if "reuse" in result:

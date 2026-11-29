@@ -23,6 +23,7 @@ from voxel_gaussian.common.config import MapConfig, TSDFConfig
 from voxel_gaussian.slam.features import pose_change
 from voxel_gaussian.slam.keyframe import Map
 from voxel_gaussian.slam.schema import Keyframe
+from voxel_gaussian.slam.timing import StageTimer
 from voxel_gaussian.slam.tsdf_icp import align
 from voxel_gaussian.tsdf.volume import TSDFVolume
 
@@ -30,9 +31,17 @@ from voxel_gaussian.tsdf.volume import TSDFVolume
 class Mapper:
     """Voxel map of the settled keyframes: fuses them, re-fuses moved ones, aligns new ones."""
 
-    def __init__(self, intrinsics: Intrinsics, tsdf: TSDFConfig, config: MapConfig, device):
+    def __init__(
+        self,
+        intrinsics: Intrinsics,
+        tsdf: TSDFConfig,
+        config: MapConfig,
+        device,
+        timer: StageTimer | None = None,
+    ):
         # min_weight: a voxel counts as surface only once enough frames have seen it.
         self.intrinsics, self.config, self.min_weight = intrinsics, config, tsdf.min_weight
+        self.timer = timer or StageTimer()  # stages "keyframe.mapper.*" (see timing.py)
         self.volume = TSDFVolume(tsdf.voxel, tsdf.block, tsdf.trunc_voxels, tsdf.depth_max, device)
         # keyframe id -> pose it was fused with. Removing a keyframe from the volume needs
         # exactly that pose, so it is kept even after bundle adjustment moves the keyframe.
@@ -66,35 +75,46 @@ class Mapper:
 
     def update(self, slam_map: Map, newest_keyframe_id: int) -> None:
         """After each keyframe: re-fuse settled keyframes that moved, fuse newly settled ones."""
-        config = self.config
+        config, timer = self.config, self.timer
 
         # 1. Keyframes already in the map that bundle adjustment has moved since (e.g. after
-        # a revisit): take them out with the old pose, put them back with the new one. Small
-        # moves are ignored; re-fusing costs two integrations.
-        for keyframe_id, pose_when_fused in list(self.pose_when_fused.items()):
-            keyframe = slam_map.keyframes[keyframe_id]
-            distance, angle = pose_change(pose_when_fused, keyframe.camera_to_world)
-            if distance > config.refuse_translation or angle > config.refuse_rotation_deg:
-                self._fuse(keyframe, pose_when_fused, remove=True)
-                self._fuse(keyframe, keyframe.camera_to_world)
-                self.pose_when_fused[keyframe_id] = keyframe.camera_to_world.copy()
-                self.stats["refused"] += 1
+        # a revisit). Only checking here, no fusion, so the two steps are timed separately.
+        # Small moves are ignored; re-fusing costs two integrations.
+        with timer("keyframe.mapper.check_moved"):
+            moved = []
+            for keyframe_id, pose_when_fused in self.pose_when_fused.items():
+                keyframe = slam_map.keyframes[keyframe_id]
+                distance, angle = pose_change(pose_when_fused, keyframe.camera_to_world)
+                if distance > config.refuse_translation or angle > config.refuse_rotation_deg:
+                    moved.append(keyframe_id)
 
-        # 2. Keyframes that have just settled: at least `settle_after` newer keyframes exist,
+        # 2. Re-fuse them: take each out with the old pose, put it back with the new one
+        # (in the same order as found).
+        if moved:
+            with timer("keyframe.mapper.refuse"):
+                for keyframe_id in moved:
+                    keyframe = slam_map.keyframes[keyframe_id]
+                    self._fuse(keyframe, self.pose_when_fused[keyframe_id], remove=True)
+                    self._fuse(keyframe, keyframe.camera_to_world)
+                    self.pose_when_fused[keyframe_id] = keyframe.camera_to_world.copy()
+                    self.stats["refused"] += 1
+
+        # 3. Keyframes that have just settled: at least `settle_after` newer keyframes exist,
         # so they have left the bundle adjustment window. Ids are positions in the list, so
         # the settled ones are the first `settled_count`.
-        settled_count = max(0, newest_keyframe_id - config.settle_after + 1)
-        for keyframe in slam_map.keyframes[:settled_count]:
-            if keyframe.id in self.pose_when_fused:  # already in the map
-                continue
-            block_codes = self._fuse(keyframe, keyframe.camera_to_world)
-            # Copy: bundle adjustment replaces keyframe.camera_to_world later, and step 1
-            # compares against the pose used here.
-            self.pose_when_fused[keyframe.id] = keyframe.camera_to_world.copy()
-            self.blocks_by_keyframe[keyframe.id] = block_codes
-            for block_code in block_codes.tolist():
-                self.keyframes_by_block.setdefault(block_code, []).append(keyframe.id)
-            self.stats["fused"] += 1
+        with timer("keyframe.mapper.fuse"):
+            settled_count = max(0, newest_keyframe_id - config.settle_after + 1)
+            for keyframe in slam_map.keyframes[:settled_count]:
+                if keyframe.id in self.pose_when_fused:  # already in the map
+                    continue
+                block_codes = self._fuse(keyframe, keyframe.camera_to_world)
+                # Copy: bundle adjustment replaces keyframe.camera_to_world later, and step 1
+                # compares against the pose used here.
+                self.pose_when_fused[keyframe.id] = keyframe.camera_to_world.copy()
+                self.blocks_by_keyframe[keyframe.id] = block_codes
+                for block_code in block_codes.tolist():
+                    self.keyframes_by_block.setdefault(block_code, []).append(keyframe.id)
+                self.stats["fused"] += 1
 
     def finish(self, slam_map: Map) -> None:
         """End of the run: everything has settled."""

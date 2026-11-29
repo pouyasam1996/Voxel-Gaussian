@@ -8,6 +8,9 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
   max_width: 640           # shrink images (keep every n-th pixel) to at most this width
   frame_step: 1            # use every n-th frame (tracking needs small motions: keep 1)
   max_frames: null         # stop after this many frames (null = all)
+  seed: null               # null = matches go to RANSAC in their natural order (OpenCV's RANSAC
+                           # has its own fixed seed, so runs repeat exactly); an integer shuffles
+                           # the matches first with this seed, so different seeds = different runs
   depth_max: 4.0           # ignore depth beyond this, metres (real sensors get noisy)
   dense:                   # Open3D dense RGB-D alignment (legacy pipeline: runs on any CPU)
     method: hybrid         # hybrid (depth + brightness) or intensity (brightness only)
