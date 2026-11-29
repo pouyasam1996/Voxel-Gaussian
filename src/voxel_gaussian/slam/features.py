@@ -174,7 +174,7 @@ def refine_pose_with_depth(
     pyramid_scale: float,
     huber_threshold_squared: float,
     iterations: int = 5,
-) -> np.ndarray:
+) -> tuple[np.ndarray, int]:
     """Pose-only refinement with the same measurement as bundle adjustment, map points fixed.
 
     RANSAC's pose only uses pixel positions. Here each matched feature also contributes its
@@ -183,6 +183,9 @@ def refine_pose_with_depth(
     pyramid_scale^level; Huber beyond sqrt(huber_threshold_squared) noise units. Gauss-Newton
     on the 6 pose numbers: a small turn w and shift t applied as X_c -> X_c + w x X_c + t,
     i.e. dX_c = [-[X_c]x | I] (w, t). Features without depth keep only their (u, v) rows.
+
+    A step is kept only if it doesn't raise the robust cost (otherwise it is halved, up to 3
+    times). Returns (world_to_camera, number of rejected step lengths).
     """
     focal_x, focal_y = intrinsics.fx, intrinsics.fy
     centre_x, centre_y = intrinsics.cx, intrinsics.cy
@@ -203,16 +206,16 @@ def refine_pose_with_depth(
     # Features found on coarser pyramid levels are located less precisely.
     noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2
 
-    world_to_camera_estimate = world_to_camera.copy()
-    for _ in range(iterations):
-        # Where the map points are in the camera with the current estimate (x, y, z: camera
-        # axes, z = depth).
+    def robust_residuals(world_to_camera_estimate: np.ndarray):
+        """Camera points, residuals and robust cost at a pose; None if a point is behind it."""
+        # Where the map points are in the camera with this estimate (x, y, z: camera axes,
+        # z = depth).
         camera_points = (
             world_points @ world_to_camera_estimate[:3, :3].T + world_to_camera_estimate[:3, 3]
         )
         x, y, z = camera_points.T
-        if np.any(z <= 1e-6):  # a point behind the camera: the estimate went wrong, stop
-            break
+        if np.any(z <= 1e-6):  # a point behind the camera: this pose is wrong
+            return None
         # Residuals: predicted (u, v, u_R) minus measured, in pixels.
         residuals = (
             np.stack(
@@ -225,6 +228,35 @@ def refine_pose_with_depth(
             )
             - measured_u_v_right
         )
+        # features without depth have no u_R measurement: zero that row
+        residuals[~has_depth, 2] = 0.0
+        # Robust cost: the sum the Huber weights below minimise. Each feature's squared error
+        # s (in noise units) counts fully up to the threshold c, and as 2 sqrt(c s) - c beyond
+        # it (grows like the error, not its square, so wrong matches count less).
+        squared_error = (residuals**2).sum(1) / noise_variance
+        cost = np.where(
+            squared_error <= huber_threshold_squared,
+            squared_error,
+            2 * np.sqrt(huber_threshold_squared * squared_error) - huber_threshold_squared,
+        ).sum()
+        return camera_points, residuals, squared_error, float(cost)
+
+    def apply_update(world_to_camera_estimate: np.ndarray, pose_update: np.ndarray):
+        """Rotate the camera by the small turn pose_update[:3], then shift it by [3:]."""
+        update_rotation = cv2.Rodrigues(pose_update[:3])[0]
+        updated = np.eye(4)
+        updated[:3, :3] = update_rotation @ world_to_camera_estimate[:3, :3]
+        updated[:3, 3] = update_rotation @ world_to_camera_estimate[:3, 3] + pose_update[3:]
+        return updated
+
+    world_to_camera_estimate = world_to_camera.copy()
+    rejected_steps = 0
+    current = robust_residuals(world_to_camera_estimate)
+    if current is None:  # RANSAC's pose already puts a point behind the camera: keep it
+        return world_to_camera_estimate, rejected_steps
+    for _ in range(iterations):
+        camera_points, residuals, squared_error, cost = current
+        x, y, z = camera_points.T
         # How (u, v, u_R) change when the camera point moves: d(u, v, u_R) / d camera point
         projection_jacobian = np.zeros((len(z), 3, 3))
         projection_jacobian[:, 0, 0] = focal_x / z
@@ -233,8 +265,7 @@ def refine_pose_with_depth(
         projection_jacobian[:, 1, 2] = -focal_y * y / z**2
         projection_jacobian[:, 2, 0] = focal_x / z
         projection_jacobian[:, 2, 2] = -(focal_x * x - focal_times_baseline) / z**2
-        # features without depth have no u_R measurement: zero that row
-        residuals[~has_depth, 2], projection_jacobian[~has_depth, 2] = 0.0, 0.0
+        projection_jacobian[~has_depth, 2] = 0.0  # no u_R measurement
         # How the camera point moves for a small turn (first 3) and shift (last 3) of the
         # camera: d camera point / d (turn, shift) = [-[X_c]x | I]
         motion_jacobian = np.zeros((len(z), 3, 6))
@@ -245,7 +276,6 @@ def refine_pose_with_depth(
 
         # Weights: 1 / noise variance, reduced for large errors (Huber) so that a few wrong
         # matches can't pull the pose.
-        squared_error = (residuals**2).sum(1) / noise_variance  # in noise units
         huber_weights = (
             np.where(
                 squared_error <= huber_threshold_squared,
@@ -258,24 +288,26 @@ def refine_pose_with_depth(
         hessian = np.einsum("n,nij,nik->jk", huber_weights, jacobian, jacobian)
         gradient = np.einsum("n,nij,ni->j", huber_weights, jacobian, residuals)
         pose_update = -np.linalg.solve(hessian + 1e-9 * np.eye(6), gradient)  # (turn, shift)
-        # Apply it: rotate the camera by the small turn, then shift it.
-        update_rotation = cv2.Rodrigues(pose_update[:3])[0]
-        world_to_camera_estimate = np.vstack(
-            [
-                np.hstack(
-                    [
-                        update_rotation @ world_to_camera_estimate[:3, :3],
-                        (update_rotation @ world_to_camera_estimate[:3, 3] + pose_update[3:])[
-                            :, None
-                        ],
-                    ]
-                ),
-                world_to_camera_estimate[3],
-            ]
-        )
+
+        # Gauss-Newton treats the error as a bowl and jumps to its bottom; where that picture
+        # is poor the jump can land higher. Keep a step only if the cost did not rise (a
+        # relative 1e-10 allows for rounding) and no point went behind the camera; otherwise
+        # halve it, up to 3 times. If no length works, stop at the last good pose.
+        accepted = None
+        for _ in range(4):  # the full step, then 1/2, 1/4, 1/8
+            candidate_pose = apply_update(world_to_camera_estimate, pose_update)
+            candidate = robust_residuals(candidate_pose)
+            if candidate is not None and candidate[3] <= cost * (1 + 1e-10):
+                accepted = candidate_pose, candidate
+                break
+            rejected_steps += 1
+            pose_update = pose_update / 2
+        if accepted is None:
+            break
+        world_to_camera_estimate, current = accepted
         if np.linalg.norm(pose_update) < 1e-9:  # converged
             break
-    return world_to_camera_estimate
+    return world_to_camera_estimate, rejected_steps
 
 
 def pose_change(pose_a: np.ndarray, pose_b: np.ndarray) -> tuple[float, float]:

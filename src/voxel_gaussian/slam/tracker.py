@@ -120,6 +120,8 @@ class Tracker:
         self.dense_links = [0, 0]  # keyframe-to-keyframe dense links: succeeded, failed
         self.reuse = {"tried": 0, "accepted": 0, "merged": 0, "correction_cm": []}
         self.finish_ms = 0.0  # final fusion after the last frame (outside process())
+        # step lengths the depth refinement rejected because they raised its error
+        self.refine_rejected_steps = 0
 
     # ------------------------------------------------------------------ results
 
@@ -330,11 +332,12 @@ class Tracker:
         # pixel position (the same measurement bundle adjustment uses).
         if self.tracker_config.refine_with_depth:
             with self.timer(f"{timing}.depth_refine"):
-                world_to_camera = refine_pose_with_depth(
+                world_to_camera, rejected_steps = refine_pose_with_depth(
                     world_to_camera, world_points[inlier_indices],
                     features.subset(frame_indices[inlier_indices]), self.intrinsics,
                     self.config.ba.baseline, orb_config.scale_factor, self.config.ba.chi2,
                 )  # fmt: skip
+                self.refine_rejected_steps += rejected_steps
         camera_to_world = np.linalg.inv(world_to_camera)
 
         # 4. Reject a pose that jumped too far from the prediction.

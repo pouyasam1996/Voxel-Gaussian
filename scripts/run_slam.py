@@ -146,6 +146,8 @@ result = {
     else float("nan"),
     "keyframe_ms_median": float(np.median(tracker.keyframe_ms)),
     "dense_links_ok_failed": list(tracker.dense_links),
+    # depth refinement: step lengths rejected because they raised the error (halved instead)
+    "refine_rejected_steps": tracker.refine_rejected_steps,
     # whole-run speed: all time in tracker.process() / frames, keyframes included, and the
     # time 95% of frames stay under (the slowest 5% are above it)
     "seed": slam_config.seed,
