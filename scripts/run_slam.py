@@ -236,6 +236,9 @@ if tracker.mapper is not None:  # only when the voxel map is switched on (slam.m
         "memory_mb": mapper.volume.memory_mb(),
         "fused": mapper.stats["fused"],
         "refused_after_move": mapper.stats["refused"],
+        # fused keyframes whose block records don't match the blocks at their fused pose
+        # (should be 0; before fix 1.1 every re-fused keyframe counted here)
+        "block_index_stale": mapper.stale_block_records(tracker.map),
         "fuse_ms_median": float(np.median(mapper.stats["fuse_ms"])),
         "icp_tried": icp_counts["tried"],
         "icp_accepted": icp_counts["accepted"],

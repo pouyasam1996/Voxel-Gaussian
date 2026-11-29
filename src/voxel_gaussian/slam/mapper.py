@@ -17,6 +17,7 @@ see what this one sees" by lookup; the revisit search will use it.
 import time
 
 import numpy as np
+import torch
 
 from voxel_gaussian.common.camera import Intrinsics
 from voxel_gaussian.common.config import MapConfig, TSDFConfig
@@ -25,7 +26,7 @@ from voxel_gaussian.slam.keyframe import Map
 from voxel_gaussian.slam.schema import Keyframe
 from voxel_gaussian.slam.timing import StageTimer
 from voxel_gaussian.slam.tsdf_icp import align
-from voxel_gaussian.tsdf.volume import TSDFVolume
+from voxel_gaussian.tsdf.volume import TSDFVolume, encode, world_to_camera
 
 
 class Mapper:
@@ -47,7 +48,7 @@ class Mapper:
         # exactly that pose, so it is kept even after bundle adjustment moves the keyframe.
         self.pose_when_fused: dict[int, np.ndarray] = {}
         # Which voxel blocks each keyframe touched, and the reverse lookup. Filled when a
-        # keyframe is first fused (not updated on a re-fuse); for the future revisit search.
+        # keyframe is fused, replaced when it is re-fused; for the future revisit search.
         self.blocks_by_keyframe: dict[int, np.ndarray] = {}  # keyframe id -> block codes
         self.keyframes_by_block: dict[int, list[int]] = {}  # block code -> keyframe ids
         # Counters for results.yaml: keyframes fused, re-fused after moving, time per fusion,
@@ -95,8 +96,10 @@ class Mapper:
                 for keyframe_id in moved:
                     keyframe = slam_map.keyframes[keyframe_id]
                     self._fuse(keyframe, self.pose_when_fused[keyframe_id], remove=True)
-                    self._fuse(keyframe, keyframe.camera_to_world)
+                    block_codes = self._fuse(keyframe, keyframe.camera_to_world)
                     self.pose_when_fused[keyframe_id] = keyframe.camera_to_world.copy()
+                    # At the new pose it touches different blocks: replace its records.
+                    self._record_blocks(keyframe_id, block_codes)
                     self.stats["refused"] += 1
 
         # 3. Keyframes that have just settled: at least `settle_after` newer keyframes exist,
@@ -111,10 +114,52 @@ class Mapper:
                 # Copy: bundle adjustment replaces keyframe.camera_to_world later, and step 1
                 # compares against the pose used here.
                 self.pose_when_fused[keyframe.id] = keyframe.camera_to_world.copy()
-                self.blocks_by_keyframe[keyframe.id] = block_codes
-                for block_code in block_codes.tolist():
-                    self.keyframes_by_block.setdefault(block_code, []).append(keyframe.id)
+                self._record_blocks(keyframe.id, block_codes)
                 self.stats["fused"] += 1
+
+    def _record_blocks(self, keyframe_id: int, block_codes: np.ndarray) -> None:
+        """Store the blocks a keyframe touched at the pose it is fused with, in both lookups.
+
+        A re-fused keyframe first loses its old entries: block -> keyframes must not keep
+        pointing to blocks it no longer touches."""
+        for block_code in self.blocks_by_keyframe.get(keyframe_id, np.zeros(0, int)).tolist():
+            keyframe_ids = self.keyframes_by_block.get(block_code)
+            if keyframe_ids is not None and keyframe_id in keyframe_ids:
+                keyframe_ids.remove(keyframe_id)
+                if not keyframe_ids:  # no keyframe touches this block any more
+                    del self.keyframes_by_block[block_code]
+        self.blocks_by_keyframe[keyframe_id] = block_codes
+        for block_code in block_codes.tolist():
+            self.keyframes_by_block.setdefault(block_code, []).append(keyframe_id)
+
+    def stale_block_records(self, slam_map: Map) -> int:
+        """Check of the two lookups (for results.yaml): how many fused keyframes have records
+        that differ from the blocks they touch at the pose they are fused with. 0 = correct.
+
+        Recomputes the blocks the same way fusing does (volume.touched_blocks), without fusing.
+        Both directions are checked: keyframe -> blocks, and block -> keyframes."""
+        # block -> keyframes, turned back into keyframe -> blocks
+        blocks_from_reverse: dict[int, set[int]] = {}
+        for block_code, keyframe_ids in self.keyframes_by_block.items():
+            for keyframe_id in keyframe_ids:
+                blocks_from_reverse.setdefault(keyframe_id, set()).add(block_code)
+        device = self.volume.device
+        stale = 0
+        for keyframe_id, pose in self.pose_when_fused.items():
+            depth = torch.as_tensor(
+                slam_map.keyframes[keyframe_id].depth, dtype=torch.float32, device=device
+            )
+            rotation, translation = world_to_camera(pose, device)
+            expected = set(
+                encode(self.volume.touched_blocks(depth, rotation, translation, self.intrinsics))
+                .cpu()
+                .numpy()
+                .tolist()
+            )
+            stored = set(self.blocks_by_keyframe.get(keyframe_id, np.zeros(0, int)).tolist())
+            if stored != expected or blocks_from_reverse.get(keyframe_id, set()) != expected:
+                stale += 1
+        return stale
 
     def finish(self, slam_map: Map) -> None:
         """End of the run: everything has settled."""
