@@ -534,15 +534,18 @@ class Tracker:
         self.current_keyframe, self.last_tracked = keyframe, None
         # Local bundle adjustment: correct this keyframe, its neighbours and their points
         # together (needs at least two keyframes).
+        # moved_by_ba: keyframes bundle adjustment gave new poses (none without it, or if it
+        # had nothing to optimize), the only ones that can have moved since they were fused.
+        moved_by_ba = []
         if self.bundle_adjustment is not None and len(self.map.keyframes) > 1:
             with timer("keyframe.ba"):
-                self.bundle_adjustment_stats.append(
-                    self.bundle_adjustment.optimize(self.map, keyframe, revisited, map_links)
-                )
+                ba_stats = self.bundle_adjustment.optimize(self.map, keyframe, revisited, map_links)
+            self.bundle_adjustment_stats.append(ba_stats)
+            moved_by_ba = ba_stats.get("moved", [])
         # 6. fuse keyframes that have settled; re-fuse fused ones that bundle adjustment moved
         if self.mapper is not None:
             with timer("keyframe.mapper"):
-                self.mapper.update(self.map, keyframe.id)
+                self.mapper.update(self.map, keyframe.id, moved_by_ba)
         self.keyframe_ms.append((time.perf_counter() - start_time) * 1000)
 
     def finish(self) -> None:

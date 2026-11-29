@@ -268,6 +268,7 @@ class LocalBA:
             "link_chi2": float(np.mean(link_chi2)) if link_chi2 else float("nan"),
             "map_links": len(map_links),  # map alignments used
             "map_dropped": dropped_map_links,  # map alignments rejected
+            "moved": list(free),  # keyframes given new poses: the mapper checks only these
             "ms": (time.perf_counter() - start_time) * 1000,
         }
 

@@ -74,16 +74,29 @@ class Mapper:
         self.stats["fuse_ms"].append((time.perf_counter() - start_time) * 1000)
         return block_codes
 
-    def update(self, slam_map: Map, newest_keyframe_id: int) -> None:
-        """After each keyframe: re-fuse settled keyframes that moved, fuse newly settled ones."""
+    def update(
+        self, slam_map: Map, newest_keyframe_id: int, moved_by_ba: list[int] | None = None
+    ) -> None:
+        """After each keyframe: re-fuse settled keyframes that moved, fuse newly settled ones.
+
+        moved_by_ba: the keyframes bundle adjustment just wrote new poses for. Only those can
+        have moved, so only those are checked. None = check every fused keyframe (finish())."""
         config, timer = self.config, self.timer
 
         # 1. Keyframes already in the map that bundle adjustment has moved since (e.g. after
         # a revisit). Only checking here, no fusion, so the two steps are timed separately.
         # Small moves are ignored; re-fusing costs two integrations.
         with timer("keyframe.mapper.check_moved"):
+            if moved_by_ba is None:
+                candidates = list(self.pose_when_fused)
+            else:
+                # Ascending ids = the order keyframes were fused in (and the order the full
+                # check used), so re-fusions happen in the same order: the voxel map's running
+                # averages, and with them the results, stay exactly the same.
+                candidates = sorted(set(moved_by_ba) & self.pose_when_fused.keys())
             moved = []
-            for keyframe_id, pose_when_fused in self.pose_when_fused.items():
+            for keyframe_id in candidates:
+                pose_when_fused = self.pose_when_fused[keyframe_id]
                 keyframe = slam_map.keyframes[keyframe_id]
                 distance, angle = pose_change(pose_when_fused, keyframe.camera_to_world)
                 if distance > config.refuse_translation or angle > config.refuse_rotation_deg:
