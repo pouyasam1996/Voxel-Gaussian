@@ -101,7 +101,16 @@ class Tracker:
         # Optional parts, each switched on in the YAML: bundle adjustment corrects keyframe
         # poses and points; the mapper builds the voxel map and aligns new keyframes to it.
         self.bundle_adjustment = None
-        if config.ba.enabled:
+        if config.ba.solver not in ("window", "incremental"):
+            raise ValueError("slam.ba.solver must be window or incremental")
+        if config.ba.enabled and config.ba.solver == "incremental":
+            from voxel_gaussian.slam.global_ba import GlobalBA  # needs gtsam
+
+            # M7: one growing graph of the whole map instead of a window
+            self.bundle_adjustment = GlobalBA(
+                intrinsics, config.ba, config.orb.scale_factor, self.timer
+            )
+        elif config.ba.enabled:
             from voxel_gaussian.slam.local_ba import LocalBA  # needs gtsam
 
             self.bundle_adjustment = LocalBA(

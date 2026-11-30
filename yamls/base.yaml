@@ -77,6 +77,13 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     depth_sigma_quad: 0.0  # explicit: part growing with depth^2, 1/m (TUM: experiments file)
     pixel_sigma_scale: 1.0 # pixel noise = this * scale_factor^level; the depth check measured
                            # errors about half the assumed size: 0.5 is the value to try
+    solver: window         # M7. window: solve the newest `window` keyframes, older ones fixed.
+                           # incremental: one growing graph of every keyframe and point
+                           # (slam/global_ba.py); after a loop the whole trajectory moves
+    map_pull_expiry: 10    # incremental: drop a voxel-map pull this many keyframes later (it
+                           # was measured against the map as it was, and would resist a later
+                           # loop correction)
+    incremental_iterations: 1  # incremental: extra solver passes after each keyframe
   reuse:                   # coming back to mapped areas ("light loop closure"), at each keyframe
     enabled: true          # only with bundle adjustment on
     skip_recent: 20        # keyframes this recent are ordinary neighbours, not revisits

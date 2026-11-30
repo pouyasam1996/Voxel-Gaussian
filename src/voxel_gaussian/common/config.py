@@ -302,6 +302,9 @@ class LocalBAConfig:
     depth_sigma: float  # explicit: sigma_z = depth_sigma + depth_sigma_quad * depth^2, m
     depth_sigma_quad: float  # explicit: the part that grows with depth^2, 1/m
     pixel_sigma_scale: float  # pixel noise = pixel_sigma_scale * scale_factor^level, px
+    solver: str  # M7: "window" (local_ba.LocalBA) or "incremental" (global_ba.GlobalBA)
+    map_pull_expiry: int  # incremental: a voxel-map pull is removed this many keyframes later
+    incremental_iterations: int  # incremental: extra solver updates after each keyframe
 
 
 @dataclass

@@ -299,6 +299,8 @@ if bundle_adjustment_runs:  # averages over all bundle adjustment runs
         # weighted error of the dense links after optimization: ~6 if dense_link_sigma is right
         "link_chi2_mean": float(np.nanmean([run["link_chi2"] for run in bundle_adjustment_runs])),
     }
+    if slam_config.ba.solver == "incremental":  # M7: solver errors (should be 0)
+        result["ba"]["failed_updates"] = int(bundle_adjustment_runs[-1].get("failed_updates", 0))
 
 # ------------------------------------------------------------------ voxel map
 
