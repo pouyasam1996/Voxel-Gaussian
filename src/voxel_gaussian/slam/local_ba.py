@@ -264,7 +264,9 @@ class LocalBA:
                 for factor, point_id, keyframe_id, pyramid_level, information in sightings:
                     error = factor.unwhitenedError(result)
                     if information is None:  # virtual model: the same noise on all three
-                        squared = error @ error / self.pixel_sigma(pyramid_level) ** 2
+                        # (computed exactly as before the explicit model existed)
+                        scaled = error / self.pixel_sigma(pyramid_level)
+                        squared = scaled @ scaled
                     else:  # explicit model: the sighting's own covariance
                         squared = error @ information @ error
                     if squared > config.chi2:

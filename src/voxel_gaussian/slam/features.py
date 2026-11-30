@@ -313,8 +313,7 @@ def stereo_residuals(
         disparity_error = residuals[:, 0] - residuals[:, 2]  # predicted - measured u - u_R
         squared_error = (residuals[:, 0] ** 2 + residuals[:, 1] ** 2) / noise_variance + np.where(
             has_depth,
-            disparity_error**2
-            / disparity_variance(features, focal_times_baseline, depth_noise),
+            disparity_error**2 / disparity_variance(features, focal_times_baseline, depth_noise),
             0.0,
         )
     return camera_points, residuals, squared_error, behind

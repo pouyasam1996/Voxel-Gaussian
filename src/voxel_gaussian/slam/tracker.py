@@ -908,9 +908,8 @@ class Tracker:
            sightings move to it (Map.merge). Closest pairs first; a point merges once per pass.
         """
         config, stats, intrinsics = self.config.points, self.points_stats, self.intrinsics
-        local_keyframes = [keyframe.id] + [
-            neighbour_id for neighbour_id, _ in self.map.covisible(keyframe)
-        ][: self.config.ba.window - 1]
+        neighbours = [neighbour_id for neighbour_id, _ in self.map.covisible(keyframe)]
+        local_keyframes = [keyframe.id, *neighbours[: self.config.ba.window - 1]]
         point_ids = np.array(
             list(dict.fromkeys(
                 int(point_id) for keyframe_id in local_keyframes

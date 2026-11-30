@@ -1,0 +1,32 @@
+# Everything from the optimization milestones switched on at once (Replica), to judge them
+# together. Each line names its milestone; set one back to its base.yaml value to leave it out.
+#   uv run python scripts/run_slam.py --experiment optimized --set slam.seed=0
+# TUM sequences: --experiment optimized_tum (same switches, TUM depth noise and link sigma).
+slam:
+  reuse:
+    enabled: false         # M2: replaced by share
+  share:
+    enabled: true          # M2: reuse the map points in view, by position
+    matcher: descriptor    # the best matcher so far (combined / icp were not better overall)
+    truth_check: true      # measurement only: share_truth in results.yaml
+  ba:
+    depth_model: explicit  # D: depth noise sigma_z = depth_sigma + depth_sigma_quad * depth^2
+    depth_sigma: 0.001     # D: Replica's depth is rendered: small, constant noise
+    depth_sigma_quad: 0.0
+    pixel_sigma_scale: 1.0 # D: left at 1; the depth check suggests 0.5, test it separately
+    depth_check: true      # measurement only: measured vs assumed noise per distance band
+    dense_links: false     # M6: no dense keyframe links in bundle adjustment (your ablation)
+  tracker:
+    track_by_projection: true     # M3: track every frame against the local map by position
+    keyframe_dense_link: false    # M6: dense link only for dense-tracked keyframes
+    dense_forces_keyframe: false  # M6
+    keyframe_rule: well_seen      # M6
+    interpolate_frames: true      # M6
+    relocalize: true              # M6 says remove, but share runs still relocalize at times:
+                                  # turn it off only once those losses are understood
+    keep_old_rgbd: false          # M6
+  orb:
+    spread: true           # M4: features spread over the image
+  points:
+    merge: true            # M5: merge duplicate points
+    cull: true             # M5: delete points rarely found or seen by one keyframe

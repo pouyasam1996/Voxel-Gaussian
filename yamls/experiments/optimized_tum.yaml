@@ -1,0 +1,35 @@
+# optimized.yaml for TUM RGB-D (real Kinect depth). Same switches; the sensor values differ:
+# depth noise growing with distance squared (the starting values dense_ba uses), and the
+# TUM dense-link sigma from tum.yaml (only used where a dense link is still made).
+#   uv run python scripts/run_slam.py --experiment optimized_tum --set data.dataset=tum_fr1_desk slam.seed=0
+slam:
+  reuse:
+    enabled: false         # M2: replaced by share
+  share:
+    enabled: true          # M2: reuse the map points in view, by position
+    matcher: descriptor    # the best matcher so far
+    truth_check: true      # measurement only
+  ba:
+    dense_link_sigma: 0.0037  # as in tum.yaml
+    depth_model: explicit  # D
+    depth_sigma: 0.002     # D: Kinect, constant part, m
+    depth_sigma_quad: 0.0025  # D: Kinect, part growing with depth^2, 1/m
+    pixel_sigma_scale: 1.0 # D: the depth check suggests 0.5, test it separately
+    depth_check: true      # measurement only
+    dense_links: false     # M6
+  tracker:
+    track_by_projection: true     # M3
+    keyframe_dense_link: false    # M6
+    dense_forces_keyframe: false  # M6
+    keyframe_rule: well_seen      # M6
+    interpolate_frames: true      # M6
+    relocalize: true              # M6: kept until the share relocalizations are understood
+    keep_old_rgbd: false          # M6
+  orb:
+    spread: true           # M4
+  points:
+    merge: true            # M5
+    cull: true             # M5
+dense_ba:                  # as in tum.yaml (not used by run_slam, kept for consistency)
+  sigma_depth: 0.002
+  sigma_depth_quad: 0.0025
