@@ -146,6 +146,8 @@ result = {
     else float("nan"),
     "keyframe_ms_median": float(np.median(tracker.keyframe_ms)),
     "dense_links_ok_failed": list(tracker.dense_links),
+    # M4: share of the orb.spread_cells grid holding at least one feature, mean over frames
+    "feature_cells_occupied": float(np.mean(tracker.extract_features.occupied_cells)),
     # depth refinement: step lengths rejected because they raised the error (halved instead)
     "refine_rejected_steps": tracker.refine_rejected_steps,
     # whole-run speed: all time in tracker.process() / frames, keyframes included, and the

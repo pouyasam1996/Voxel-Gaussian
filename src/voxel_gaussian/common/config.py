@@ -254,6 +254,10 @@ class OrbOdometryConfig:
     ratio: float
     ransac_px: float
     min_inliers: int
+    spread: bool  # M4: detect more corners, keep the strongest per grid cell
+    spread_cells: list[int]  # grid columns, rows
+    spread_oversample: int  # detect this many times `features` candidates first
+    spread_fast_threshold: int  # corner threshold for that detection (OpenCV default 20)
 
 
 @dataclass

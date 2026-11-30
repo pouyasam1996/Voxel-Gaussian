@@ -26,17 +26,81 @@ class OrbExtractor:
         # before it counts as sitting on an object edge (see depth_at).
         self.max_depth_spread_ratio = max_depth_spread_ratio
         self.neighbourhood_3x3 = np.ones((3, 3), np.uint8)
+        # orb.spread (M4): a second detector finds `spread_oversample` times more candidates,
+        # with a lower corner threshold; _spread then keeps the strongest per grid cell.
+        self.config = config
+        self.spread_detector = None
+        if config.spread:
+            self.spread_detector = cv2.ORB.create(
+                nfeatures=config.features * config.spread_oversample,
+                scaleFactor=config.scale_factor,
+                nlevels=config.levels,
+                fastThreshold=config.spread_fast_threshold,
+            )
+        # share of grid cells holding at least one feature, per image (results.yaml)
+        self.occupied_cells: list[float] = []
 
     def __call__(self, color: np.ndarray, depth: np.ndarray) -> Features:
         """ORB features of an RGB image, with the depth at each one (0 = untrusted)."""
         grayscale_image = cv2.cvtColor(color, cv2.COLOR_RGB2GRAY)  # ORB works on brightness
-        keypoints, descriptors = self.orb.detectAndCompute(grayscale_image, None)
+        if self.spread_detector is None:
+            keypoints, descriptors = self.orb.detectAndCompute(grayscale_image, None)
+        else:
+            candidates = self.spread_detector.detect(grayscale_image, None)
+            kept = self._spread(candidates, grayscale_image.shape)
+            # descriptors for the kept corners (same pyramid settings, so the same descriptor
+            # a normal detection would give; corners too close to the border are dropped)
+            keypoints, descriptors = self.orb.compute(grayscale_image, kept)
+        self.occupied_cells.append(self._occupied_share(keypoints, grayscale_image.shape))
         if descriptors is None:  # no corners at all (e.g. a blank wall): zero features
             empty = np.zeros(0)
             return Features(np.zeros((0, 2)), empty.astype(int), np.zeros((0, 32), np.uint8), empty)
         pixels = np.array([keypoint.pt for keypoint in keypoints], np.float64)  # (x, y)
         pyramid_level = np.array([keypoint.octave for keypoint in keypoints], int)
         return Features(pixels, pyramid_level, descriptors, self.depth_at(depth, pixels))
+
+    def _cells(self, keypoints, image_shape) -> np.ndarray:
+        """Grid cell number (row * columns + column) of each keypoint."""
+        columns, rows = self.config.spread_cells
+        height, width = image_shape[:2]
+        points = np.array([keypoint.pt for keypoint in keypoints], float).reshape(-1, 2)
+        column = np.clip((points[:, 0] * columns / width).astype(int), 0, columns - 1)
+        row = np.clip((points[:, 1] * rows / height).astype(int), 0, rows - 1)
+        return row * columns + column
+
+    def _spread(self, keypoints, image_shape) -> list:
+        """Keep `features` corners spread over the image.
+
+        Each grid cell first keeps up to features / cells of its strongest corners (by ORB's
+        corner score), so plain areas keep a few corners too; the slots left over (cells with
+        fewer corners than their share) go to the strongest remaining corners anywhere."""
+        target = self.config.features
+        if len(keypoints) <= target:
+            return list(keypoints)
+        columns, rows = self.config.spread_cells
+        quota = max(1, target // (columns * rows))
+        cells = self._cells(keypoints, image_shape)
+        strength = np.array([keypoint.response for keypoint in keypoints])
+        # sorted by cell, strongest first inside each cell; rank = place inside its cell
+        order = np.lexsort((-strength, cells))
+        cell_starts = np.r_[0, np.flatnonzero(np.diff(cells[order])) + 1]
+        cell_sizes = np.diff(np.r_[cell_starts, len(order)])
+        rank = np.arange(len(order)) - np.repeat(cell_starts, cell_sizes)
+        chosen = np.zeros(len(keypoints), bool)
+        chosen[order[rank < quota]] = True
+        # fill the remaining slots with the strongest corners not yet chosen
+        free_slots = target - int(chosen.sum())
+        if free_slots > 0:
+            rest = np.flatnonzero(~chosen)
+            chosen[rest[np.argsort(-strength[rest], kind="stable")[:free_slots]]] = True
+        return [keypoints[index] for index in np.flatnonzero(chosen)]
+
+    def _occupied_share(self, keypoints, image_shape) -> float:
+        """Share of the grid cells (orb.spread_cells) holding at least one keypoint."""
+        columns, rows = self.config.spread_cells
+        if len(keypoints) == 0:
+            return 0.0
+        return len(np.unique(self._cells(keypoints, image_shape))) / (columns * rows)
 
     def depth_at(self, depth: np.ndarray, pixels: np.ndarray) -> np.ndarray:
         """Depth at each feature, 0 where it can't be trusted.

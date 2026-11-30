@@ -23,6 +23,11 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     ratio: 0.7             # keep a match if best distance < ratio x second best
     ransac_px: 3.0         # a 2D-3D match agrees with a pose within this many pixels
     min_inliers: 20        # fewer: tracking failed for this frame
+    spread: false          # M4: spread features over the image instead of keeping only the
+                           # strongest corners (which bunch up where texture is strong)
+    spread_cells: [8, 6]   # grid columns, rows; each cell keeps up to features / cells corners
+    spread_oversample: 3   # first detect this many times `features` candidates ...
+    spread_fast_threshold: 7  # ... with a lower corner threshold, so plain areas get some too
   tracker:                 # keyframe tracker (scripts/run_slam.py); also uses orb, dense above
     keyframe_max_translation: 0.10   # new keyframe after moving this far from the last one, m
     keyframe_max_rotation_deg: 6.0   # ... or turning this much
