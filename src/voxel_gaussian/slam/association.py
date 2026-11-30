@@ -86,6 +86,49 @@ def window_pairs(point_pixels: np.ndarray, feature_pixels: np.ndarray, radius: f
     return point_index[close], feature_index[close], distance[close]
 
 
+def radius_pairs(positions: np.ndarray, radius: float):
+    """Every pair (i, j), i < j, of 3D points less than `radius` apart, with the distance.
+
+    Same idea as window_pairs, in 3D: points go into cubes of side `radius`; a close pair is
+    in the same cube or in two touching ones (27 per point, counted once each way)."""
+    empty = (np.zeros(0, int), np.zeros(0, int), np.zeros(0))
+    if len(positions) < 2:
+        return empty
+    # cube (x, y, z) -> one number: 16 bits per axis (+-32768 cubes, about +-1 km at 3 cm),
+    # offset to keep them positive; 48 bits in all, well inside int64
+    offset, size = 1 << 15, 1 << 16
+
+    def cube_key(cubes: np.ndarray) -> np.ndarray:
+        shifted = cubes + offset
+        return (shifted[:, 0] * size + shifted[:, 1]) * size + shifted[:, 2]
+
+    cubes = np.floor(positions / radius).astype(np.int64)
+    order = np.argsort(cube_key(cubes), kind="stable")
+    sorted_keys = cube_key(cubes)[order]
+    first_list, second_list = [], []
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                keys = cube_key(cubes + np.array([dx, dy, dz]))
+                first = np.searchsorted(sorted_keys, keys, "left")
+                last = np.searchsorted(sorted_keys, keys, "right")
+                counts = last - first
+                total = int(counts.sum())
+                if total == 0:
+                    continue
+                starts = np.repeat(first, counts)
+                within = np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)
+                first_list.append(np.repeat(np.arange(len(positions)), counts))
+                second_list.append(order[starts + within])
+    point_a = np.concatenate(first_list)
+    point_b = np.concatenate(second_list)
+    once = point_a < point_b  # each pair once, and no point with itself
+    point_a, point_b = point_a[once], point_b[once]
+    distance = np.linalg.norm(positions[point_a] - positions[point_b], axis=1)
+    close = distance < radius
+    return point_a[close], point_b[close], distance[close]
+
+
 def pair_bits(descriptors_a: np.ndarray, descriptors_b: np.ndarray) -> np.ndarray:
     """Differing bits between descriptors_a[k] and descriptors_b[k], for each k."""
     return POPCOUNT[np.bitwise_xor(descriptors_a, descriptors_b)].sum(1).astype(float)

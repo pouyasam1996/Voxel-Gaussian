@@ -156,6 +156,12 @@ class Tracker:
         self.share_drift: list[dict] = []
         for key in ("drift_from_voxel", "drift_from_features", "drift_from_none", "icp_rounds"):
             self.share_stats[key] = 0
+        # points.merge / points.cull: what _maintain_points did (results.yaml "points")
+        self.points_stats = dict.fromkeys(
+            ["merged", "merge_rejected_shared", "merge_rejected_look", "culled_lonely",
+             "culled_rarely_found"],
+            0,
+        )  # fmt: skip
         # tracker.track_by_projection: how per-frame tracking by position went
         self.projection_stats = dict.fromkeys(
             ["tried", "ok", "few_points", "few_matches", "few_inliers", "jump"], 0
@@ -672,6 +678,11 @@ class Tracker:
         if self.mapper is not None:
             with timer("keyframe.mapper"):
                 self.mapper.update(self.map, keyframe.id, moved_by_ba)
+        # 7. keep the map clean (points.merge / points.cull). After bundle adjustment, so the
+        # positions compared are the refined ones.
+        if self.config.points.merge or self.config.points.cull:
+            with timer("keyframe.points"):
+                self._maintain_points(keyframe)
         self.keyframe_ms.append((time.perf_counter() - start_time) * 1000)
 
     def finish(self) -> None:
@@ -801,6 +812,132 @@ class Tracker:
             self.map.observe(point_id, keyframe, feature_index)
         stats["attached_recent"] += len(recent_pairs)
         stats["attached_old"] += len(kept_old)
+
+    def _maintain_points(self, keyframe: Keyframe) -> None:
+        """M5, after each keyframe, on the points of its neighbourhood (the keyframe and those
+        sharing the most points with it, up to the bundle adjustment window):
+
+        1. Counters (points.cull): a point "should have been seen" by this keyframe if it lands
+           in the image, in front of the camera, where the measured depth agrees with its own
+           (share.depth_agree; not hidden). visible += 1 then, and found += 1 if the keyframe
+           actually matched it. A point it matched always counts as visible too.
+        2. Cull (points.cull): delete a point seen by only one keyframe once cull_after newer
+           keyframes exist (it was never found again), or one that should have been seen by at
+           least cull_min_visible keyframes but was matched by fewer than cull_found_ratio of
+           them (probably a wrong or unstable corner). Points this keyframe matched are kept:
+           they were just confirmed.
+        3. Merge (points.merge): two points closer than merge_distance (or a pair the share
+           matcher recorded as a duplicate), whose descriptors are at most merge_max_bits apart
+           (closest pair of their sightings), and never seen as two features by one keyframe,
+           are one corner stored twice: the one seen by more keyframes is kept, the other's
+           sightings move to it (Map.merge). Closest pairs first; a point merges once per pass.
+        """
+        config, stats, intrinsics = self.config.points, self.points_stats, self.intrinsics
+        local_keyframes = [keyframe.id] + [
+            neighbour_id for neighbour_id, _ in self.map.covisible(keyframe)
+        ][: self.config.ba.window - 1]
+        point_ids = np.array(
+            list(dict.fromkeys(
+                int(point_id) for keyframe_id in local_keyframes
+                for point_id in self.map.keyframes[keyframe_id].point_ids if point_id >= 0
+            )),
+            int,
+        )  # fmt: skip
+        if len(point_ids) == 0:
+            return
+
+        if config.cull:
+            # --- 1. Counters.
+            positions = np.array([self.map.points[point_id].position for point_id in point_ids])
+            pixels, point_depth = association.project(
+                positions, np.linalg.inv(keyframe.camera_to_world), intrinsics
+            )
+            inside = (
+                (point_depth > 0.1)
+                & (pixels[:, 0] >= 0) & (pixels[:, 0] < intrinsics.width - 0.5)
+                & (pixels[:, 1] >= 0) & (pixels[:, 1] < intrinsics.height - 0.5)
+            )  # fmt: skip
+            rows = np.clip(np.round(pixels[:, 1]).astype(int), 0, intrinsics.height - 1)
+            columns = np.clip(np.round(pixels[:, 0]).astype(int), 0, intrinsics.width - 1)
+            measured = keyframe.depth[rows, columns]
+            not_hidden = (measured > 0) & (
+                np.abs(measured - point_depth) <= self.config.share.depth_agree * point_depth
+            )
+            should_see = inside & not_hidden
+            for index, point_id in enumerate(point_ids.tolist()):
+                point = self.map.points[point_id]
+                matched = keyframe.id in point.sightings
+                if should_see[index] or matched:
+                    point.visible += 1
+                if matched:
+                    point.found += 1
+            # --- 2. Cull.
+            for point_id in point_ids.tolist():
+                point = self.map.points[point_id]
+                if keyframe.id in point.sightings:  # just confirmed by this keyframe
+                    continue
+                if len(point.sightings) <= 1 and keyframe.id - point.born >= config.cull_after:
+                    self.map.remove_point(point_id)
+                    stats["culled_lonely"] += 1
+                elif (
+                    point.visible >= config.cull_min_visible
+                    and point.found < config.cull_found_ratio * point.visible
+                ):
+                    self.map.remove_point(point_id)
+                    stats["culled_rarely_found"] += 1
+            point_ids = np.array([p for p in point_ids.tolist() if p in self.map.points], int)
+
+        if config.merge and len(point_ids) >= 2:
+            # --- 3. Merge: candidate pairs, closest first.
+            positions = np.array([self.map.points[point_id].position for point_id in point_ids])
+            first, second, distance = association.radius_pairs(positions, config.merge_distance)
+            candidates = [
+                (float(gap), int(point_ids[a]), int(point_ids[b]))
+                for a, b, gap in zip(first, second, distance, strict=True)
+            ]
+            # pairs the share matcher found tied for one feature (share.duplicate_distance)
+            local = set(point_ids.tolist())
+            for point_a, point_b in list(self.duplicate_candidates):
+                if point_a in local and point_b in local:
+                    gap = np.linalg.norm(
+                        self.map.points[point_a].position - self.map.points[point_b].position
+                    )
+                    candidates.append((float(gap), point_a, point_b))
+                    del self.duplicate_candidates[(point_a, point_b)]
+            candidates.sort()
+            merged_now = set()
+            for _, point_a, point_b in candidates:
+                if point_a in merged_now or point_b in merged_now:
+                    continue
+                if point_a not in self.map.points or point_b not in self.map.points:
+                    continue
+                sightings_a = self.map.points[point_a].sightings
+                sightings_b = self.map.points[point_b].sightings
+                if sightings_a.keys() & sightings_b.keys():  # one keyframe sees both: two corners
+                    stats["merge_rejected_shared"] += 1
+                    continue
+                descriptors_a = np.array(
+                    [self.map.keyframes[k].features.descriptors[f] for k, f in sightings_a.items()]
+                )
+                descriptors_b = np.array(
+                    [self.map.keyframes[k].features.descriptors[f] for k, f in sightings_b.items()]
+                )
+                closest_bits = association.pair_bits(
+                    np.repeat(descriptors_a, len(descriptors_b), axis=0),
+                    np.tile(descriptors_b, (len(descriptors_a), 1)),
+                ).min()
+                if closest_bits > config.merge_max_bits:
+                    stats["merge_rejected_look"] += 1
+                    continue
+                # keep the point seen by more keyframes (tie: the older id)
+                keep, drop = (
+                    (point_a, point_b)
+                    if (len(sightings_a), -point_a) >= (len(sightings_b), -point_b)
+                    else (point_b, point_a)
+                )
+                self.map.merge(keep, drop)
+                merged_now.update((point_a, point_b))
+                stats["merged"] += 1
 
     def _record_tie(
         self, keyframe: Keyframe, feature_index: int, point_id: int, source: str,

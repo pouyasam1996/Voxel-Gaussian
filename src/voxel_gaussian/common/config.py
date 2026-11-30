@@ -349,6 +349,17 @@ class ShareConfig:  # Tracker._share_by_position; replaces reuse and neighbour p
 
 
 @dataclass
+class PointsConfig:  # M5: Tracker._maintain_points, after each keyframe
+    merge: bool
+    merge_distance: float
+    merge_max_bits: int
+    cull: bool
+    cull_after: int
+    cull_min_visible: int
+    cull_found_ratio: float
+
+
+@dataclass
 class MapConfig:
     enabled: bool
     settle_after: int
@@ -379,6 +390,7 @@ class SlamConfig:
     reuse: ReuseConfig
     revisit: RevisitConfig
     share: ShareConfig
+    points: PointsConfig
     map: MapConfig
 
 

@@ -36,7 +36,7 @@ class Map:
         self._next_point_id += 1
         # Copy the position: the caller's array may be a row of a larger array it keeps using,
         # and the point must not change when that array does.
-        self.points[point_id] = MapPoint(position.copy())
+        self.points[point_id] = MapPoint(position.copy(), born=keyframe.id)
         # A point always starts with the one sighting that created it.
         self.observe(point_id, keyframe, feature_index)
         return point_id
@@ -67,6 +67,10 @@ class Map:
         if keep_id == drop_id or keep_id not in self.points or drop_id not in self.points:
             return
         kept, dropped = self.points[keep_id], self.points.pop(drop_id)
+        # The kept point inherits the dropped one's history (points.cull counters).
+        kept.born = min(kept.born, dropped.born)
+        kept.visible += dropped.visible
+        kept.found += dropped.found
         # Hand each of the dropped point's sightings over to the kept point.
         for keyframe_id, feature_index in dropped.sightings.items():
             keyframe = self.keyframes[keyframe_id]
@@ -79,6 +83,14 @@ class Map:
                 # feature now refers to the kept point instead of the dropped one.
                 kept.sightings[keyframe_id] = feature_index
                 keyframe.point_ids[feature_index] = keep_id
+
+    def remove_point(self, point_id: int) -> None:
+        """Delete a map point and every sighting of it (points.cull: an unreliable point)."""
+        point = self.points.pop(point_id, None)
+        if point is None:
+            return
+        for keyframe_id, feature_index in point.sightings.items():
+            self.keyframes[keyframe_id].point_ids[feature_index] = -1
 
     def covisible(self, keyframe: Keyframe) -> list[tuple[int, int]]:
         """Other keyframes sharing map points with keyframe: (id, shared count), most first.

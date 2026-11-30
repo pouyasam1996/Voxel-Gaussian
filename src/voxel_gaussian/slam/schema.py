@@ -79,6 +79,11 @@ class MapPoint:
 
     position: np.ndarray  # world position
     sightings: dict[int, int] = field(default_factory=dict)  # keyframe id -> feature index
+    # points.cull (M5): the keyframe that made it, and over the keyframes it should have been
+    # seen by (in view, not hidden), how many did and how many actually matched it
+    born: int = -1
+    visible: int = 0
+    found: int = 0
 
 
 @dataclass

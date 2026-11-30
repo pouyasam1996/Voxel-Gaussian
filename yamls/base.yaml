@@ -112,6 +112,16 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     confident_bits: 40     # icp: old matches this similar (and unambiguous) start the correction
     joint_voxel: false     # icp (C): correct with features + voxel-map surface in one solve
     surface_sigma: 0.005   # joint_voxel: typical gap of a depth point to the map surface, m
+  points:                  # M5: keep the map clean, after each keyframe (its neighbourhood)
+    merge: false           # merge duplicates: one corner stored as two points
+    merge_distance: 0.03   # ... closer than this, m (and recorded share ties within
+                           # share.duplicate_distance)
+    merge_max_bits: 40     # ... with descriptors at most this many bits apart, and never seen
+                           # as two features by the same keyframe; the one seen more is kept
+    cull: false            # delete unreliable points:
+    cull_after: 3          # ... seen by only one keyframe once this many newer keyframes exist
+    cull_min_visible: 4    # ... or, once it should have been seen by this many keyframes,
+    cull_found_ratio: 0.25 # ... actually matched by fewer than this share of them
   map:                     # voxel map built while tracking (TSDF settings: tsdf section below)
     enabled: true
     settle_after: 10       # fuse a keyframe once this many newer ones exist (left BA's window)

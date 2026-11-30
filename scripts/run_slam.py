@@ -179,6 +179,10 @@ result["cameras_per_point_mean"] = (
     if tracker.map.points
     else 0.0
 )
+# Map size at the end (M5 merges duplicates and deletes unreliable points).
+result["map_points_final"] = len(tracker.map.points)
+if slam_config.points.merge or slam_config.points.cull:
+    result["points"] = dict(tracker.points_stats)
 if slam_config.share.enabled:  # sharing points by position (slam.share)
     share_stats = tracker.share_stats
     result["share"] = {
@@ -395,6 +399,8 @@ if "share" in result:
     print("share:", result["share"])
 if "projection" in result:
     print("tracking by projection:", result["projection"])
+if "points" in result:
+    print(f"map points: {result['map_points_final']}, clean-up: {result['points']}")
 if "share_truth" in result:
     print("share truth check (share of ties over 5 cm / 10 cm off, true poses):")
     for group, values in result["share_truth"].items():
