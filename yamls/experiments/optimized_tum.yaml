@@ -17,6 +17,7 @@ slam:
     pixel_sigma_scale: 1.0 # D: the depth check suggests 0.5, test it separately
     depth_check: true      # measurement only
     dense_links: false     # M6
+    solver: incremental    # M7: one growing graph of the whole map
   tracker:
     track_by_projection: true     # M3
     keyframe_dense_link: false    # M6
@@ -30,6 +31,14 @@ slam:
   points:
     merge: true            # M5
     cull: true             # M5
+  map:
+    icp_depth_weighting: true  # M8: far scan points count less (tsdf.weight_* numbers)
+    icp_stop: 0.0001       # M8: early stop, 0.1 mm ...
+    icp_stop_deg: 0.01     # ... and 0.01 degrees
+tsdf:
+  depth_weighting: true    # M8: far depth counts less in fusion; same model as ba below
+  weight_sigma: 0.002
+  weight_sigma_quad: 0.0025
 dense_ba:                  # as in tum.yaml (not used by run_slam, kept for consistency)
   sigma_depth: 0.002
   sigma_depth_quad: 0.0025

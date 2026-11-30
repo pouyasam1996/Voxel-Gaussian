@@ -16,6 +16,7 @@ slam:
     pixel_sigma_scale: 1.0 # D: left at 1; the depth check suggests 0.5, test it separately
     depth_check: true      # measurement only: measured vs assumed noise per distance band
     dense_links: false     # M6: no dense keyframe links in bundle adjustment (your ablation)
+    solver: incremental    # M7: one growing graph of the whole map (window: the old solver)
   tracker:
     track_by_projection: true     # M3: track every frame against the local map by position
     keyframe_dense_link: false    # M6: dense link only for dense-tracked keyframes
@@ -30,3 +31,8 @@ slam:
   points:
     merge: true            # M5: merge duplicate points
     cull: true             # M5: delete points rarely found or seen by one keyframe
+  map:
+    icp_stop: 0.0001       # M8: stop the map alignment once a step is under 0.1 mm ...
+    icp_stop_deg: 0.01     # ... and 0.01 degrees
+    # icp_depth_weighting / tsdf.depth_weighting (M8) stay off here: Replica's rendered depth
+    # has no noise growing with distance (depth_sigma_quad 0), so every weight would be 1.
