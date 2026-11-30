@@ -63,8 +63,9 @@ class AdaptiveMap:
         self.coarse, self.refined, self.factor = coarse, refined, fine_factor
         c = coarse
         self.fine = TSDFVolume(
-            c.voxel_size / fine_factor, c.block, c.trunc / c.voxel_size, c.depth_max, c.device
-        )
+            c.voxel_size / fine_factor, c.block, c.trunc / c.voxel_size, c.depth_max, c.device,
+            c.depth_weighting,
+        )  # fmt: skip
         # the fine blocks that make up the refined coarse blocks
         keys = self.coarse_keys(refined)
         r = torch.arange(fine_factor, device=c.device)

@@ -153,6 +153,9 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
     icp_max_correction: 0.05   # reject an alignment that moves the keyframe more, m
     icp_max_correction_deg: 3.0
     icp_link_sigma: 0.002  # typical error of one map alignment, m (stiffness scale, to calibrate)
+    icp_depth_weighting: false  # M8: weight scan points by depth noise (tsdf.weight_* numbers)
+    icp_stop: 0.0          # M8: stop once a step moves less than this, m (0 = always icp_iters)
+    icp_stop_deg: 0.01     # ... and turns less than this, degrees
 
 data:
   dataset: replica_room0   # yamls/datasets/<name>.yaml
@@ -173,6 +176,14 @@ tsdf:
   trunc_voxels: 4.0        # truncation band, in voxels (4 x 5 cm = 20 cm)
   depth_max: 10.0          # ignore depth beyond this, metres
   min_weight: 1.0          # surface: only voxels seen by more frames than this
+  depth_weighting: false   # M8: a far depth measurement counts less than a near one. Weight
+                           # (sigma_z(weight_reference) / sigma_z(d))^2, limited to
+                           # [weight_floor, 1], sigma_z(d) = weight_sigma + weight_sigma_quad*d^2.
+                           # Used by fusion and (map.icp_depth_weighting) the map alignment.
+  weight_sigma: 0.002      # m (same numbers as ba.depth_sigma for one depth model)
+  weight_sigma_quad: 0.0025  # 1/m
+  weight_reference: 1.0    # nearer than this counts as one full frame, m
+  weight_floor: 0.05       # a measurement always adds at least this much
 
 icp:                       # snapping each camera onto the fused surface with its depth
   iters: 5                 # 0 = off

@@ -72,6 +72,11 @@ class TSDFConfig:
     trunc_voxels: float
     depth_max: float
     min_weight: float
+    depth_weighting: bool  # M8: far depth counts less (tsdf/volume.py, slam/tsdf_icp.py)
+    weight_sigma: float  # depth noise sigma_z = weight_sigma + weight_sigma_quad * d^2, m
+    weight_sigma_quad: float
+    weight_reference: float  # depth that counts as one full measurement, m
+    weight_floor: float  # smallest weight one measurement can get
 
 
 @dataclass
@@ -382,6 +387,9 @@ class MapConfig:
     icp_max_correction: float
     icp_max_correction_deg: float
     icp_link_sigma: float
+    icp_depth_weighting: bool  # M8: weight each scan point by its depth noise (tsdf weights)
+    icp_stop: float  # M8: stop ICP once a step moves less than this, m (0 = all iterations)
+    icp_stop_deg: float  # ... and turns less than this, degrees
 
 
 @dataclass

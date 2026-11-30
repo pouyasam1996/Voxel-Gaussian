@@ -313,10 +313,8 @@ if tracker.mapper is not None:  # only when the voxel map is switched on (slam.m
     save_ply(run_folder / "surface.ply", surface_points, surface_colors, surface_normals)
     # Reference: the same keyframe images fused with their TRUE poses. Comparing with it
     # measures only what pose errors do to the surface (same images, same voxel size).
-    reference_volume = TSDFVolume(
-        tsdf_config.voxel, tsdf_config.block, tsdf_config.trunc_voxels,
-        tsdf_config.depth_max, device,
-    )  # fmt: skip
+    # (same depth weighting as ours, so only the poses differ)
+    reference_volume = TSDFVolume.from_config(tsdf_config, device)
     for keyframe in tracker.map.keyframes:
         reference_volume.integrate(
             keyframe.depth,
@@ -370,6 +368,7 @@ if tracker.mapper is not None:  # only when the voxel map is switched on (slam.m
         "icp_dropped_by_ba": int(sum(run.get("map_dropped", 0) for run in bundle_adjustment_runs)),
         "icp_correction_cm_median": float(np.median(mapper.icp_correction_cm or [0.0])),
         "icp_rms_mm_median": float(np.median(mapper.icp_rms_mm or [0.0])),
+        "icp_iterations_mean": float(np.mean(mapper.icp_iterations or [0.0])),
     }
 
 # ------------------------------------------------------------------ report

@@ -21,6 +21,16 @@ Changes from gaussian-slam: poses are camera -> world (T_wc, 4x4) with Intrinsic
 SLAM code; integrate() can also REMOVE a frame (exact inverse of adding it, given the same
 images and pose), so a keyframe whose pose was corrected can be moved; and it returns the
 codes of the blocks the frame touched (what the camera saw).
+
+Depth weighting (M8, optional: depth_weighting=(sigma, sigma_quad, reference, floor)).
+Depth gets noisier with distance; with the sensor model sigma_z(d) = sigma + sigma_quad * d^2
+a far measurement should count less than a near one. Each measurement then adds
+    m = ((sigma_z(reference) / sigma_z(d))^2, limited to [floor, 1])
+instead of 1: value = (W * value + m * new) / (W + m), W += m. A measurement at or nearer
+than `reference` metres counts as one full frame, so `weight` stays "frames' worth of
+measurement" and min_weight keeps its meaning for near views; voxels seen only from far
+away need more views to count as surface. Removal is the same inverse with m.
+Off (None): every measurement adds exactly 1, the original arithmetic.
 """
 
 import math
@@ -30,6 +40,7 @@ import torch
 
 from voxel_gaussian.common.camera import Intrinsics
 
+EMPTY = 1e-3  # depth weighting: a voxel whose weight falls below this after removal is empty
 _OFF = 1 << 20  # shift coordinates to be positive; 21 bits each fit into one int64
 
 
@@ -46,6 +57,14 @@ def find(sorted_codes: torch.Tensor, query: torch.Tensor):
         return zeros, zeros.bool()
     idx = torch.searchsorted(sorted_codes, query).clamp(max=len(sorted_codes) - 1)
     return idx, sorted_codes[idx] == query
+
+
+def depth_weights(depth: torch.Tensor, depth_weighting) -> torch.Tensor:
+    """Weight m of each depth measurement (see the module docstring); depth in metres."""
+    sigma, sigma_quad, reference, floor = depth_weighting
+    noise = sigma + sigma_quad * depth**2
+    reference_noise = sigma + sigma_quad * reference**2
+    return ((reference_noise / noise) ** 2).clamp(min=floor, max=1.0)
 
 
 def world_to_camera(T_wc: np.ndarray, device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -66,8 +85,11 @@ class TSDFVolume:
         trunc_voxels: float = 4.0,
         depth_max: float = 10.0,
         device="cpu",
+        depth_weighting: tuple[float, float, float, float] | None = None,
     ):
         self.voxel_size = voxel_size
+        # (sigma, sigma_quad, reference depth, floor) or None: see the module docstring
+        self.depth_weighting = tuple(depth_weighting) if depth_weighting is not None else None
         self.block = block
         self.trunc = trunc_voxels * voxel_size  # in metres
         self.depth_max = depth_max
@@ -141,7 +163,8 @@ class TSDFVolume:
         [0, 1], camera -> world pose T_wc. Returns the codes of the blocks it touched.
 
         Removing undoes the running average exactly: value = (w * value - new) / (w - 1),
-        weight -= 1 (a voxel back at weight 0 is empty again). It needs the same images and
+        weight -= 1 (a voxel back at weight 0 is empty again); with depth weighting, the
+        same with the measurement's weight m in place of 1. It needs the same images and
         the same pose that were used to add the frame.
         only_blocks: sorted block codes; blocks outside them are never created or updated
         (the fine level of tsdf/adaptive.py).
@@ -179,7 +202,9 @@ class TSDFVolume:
         # Running averages; views share memory with the storage, so this updates it.
         tsdf, weight, rgb = self.tsdf.view(-1), self.weight.view(-1), self.color.view(-1, 3)
         w = weight[flat]
-        if not remove:
+        if self.depth_weighting is not None:
+            self._weighted_update(flat, w, sdf, color[vi, ui], depth[vi, ui], remove)
+        elif not remove:
             tsdf[flat] = (w * tsdf[flat] + sdf) / (w + 1)
             rgb[flat] = (w[:, None] * rgb[flat] + color[vi, ui]) / (w[:, None] + 1)
             weight[flat] = w + 1
@@ -192,6 +217,27 @@ class TSDFVolume:
             )
             weight[flat] = w1
         return encode(keys).cpu().numpy()
+
+    def _weighted_update(self, flat, w, sdf, rgb_new, measured_depth, remove: bool) -> None:
+        """Running averages with per-measurement weights m (depth weighting)."""
+        tsdf, weight, rgb = self.tsdf.view(-1), self.weight.view(-1), self.color.view(-1, 3)
+        m = depth_weights(measured_depth, self.depth_weighting)
+        if not remove:
+            w_new = w + m
+            tsdf[flat] = (w * tsdf[flat] + m * sdf) / w_new
+            rgb[flat] = (w[:, None] * rgb[flat] + m[:, None] * rgb_new) / w_new[:, None]
+            weight[flat] = w_new
+            return
+        # Removal. Float rounding leaves tiny remainders where the voxel should be empty:
+        # below EMPTY (far under the smallest weight a frame can add, `floor`) it is emptied.
+        w_left = w - m
+        left = w_left > EMPTY
+        safe = torch.where(left, w_left, torch.ones_like(w_left))
+        tsdf[flat] = torch.where(left, (w * tsdf[flat] - m * sdf) / safe, 0.0)
+        rgb[flat] = torch.where(
+            left[:, None], (w[:, None] * rgb[flat] - m[:, None] * rgb_new) / safe[:, None], 0.0
+        )
+        weight[flat] = torch.where(left, w_left, 0.0)
 
     def voxels(self, min_weight: float = 0.0):
         """Voxels seen by more than `min_weight` frames: (N, 3) coordinates, tsdf, weight, colour."""
@@ -212,14 +258,30 @@ class TSDFVolume:
             "block": self.block,
             "trunc_voxels": self.trunc / self.voxel_size,
             "depth_max": self.depth_max,
+            # None when off; a plain list otherwise (torch.load(weights_only=True) accepts it)
+            "depth_weighting": list(self.depth_weighting) if self.depth_weighting else None,
             **{k: getattr(self, k).cpu() for k in ("codes", "keys", "tsdf", "weight", "color")},
         }
 
     @classmethod
+    def from_config(cls, tsdf, device="cpu") -> "TSDFVolume":
+        """Volume with the tsdf section's settings (common/config.py TSDFConfig)."""
+        weighting = None
+        if tsdf.depth_weighting:
+            weighting = (
+                tsdf.weight_sigma,
+                tsdf.weight_sigma_quad,
+                tsdf.weight_reference,
+                tsdf.weight_floor,
+            )
+        return cls(tsdf.voxel, tsdf.block, tsdf.trunc_voxels, tsdf.depth_max, device, weighting)
+
+    @classmethod
     def from_state(cls, state: dict, device="cpu") -> "TSDFVolume":
         vol = cls(
-            state["voxel_size"], state["block"], state["trunc_voxels"], state["depth_max"], device
-        )
+            state["voxel_size"], state["block"], state["trunc_voxels"], state["depth_max"], device,
+            state.get("depth_weighting"),  # absent in volumes saved before M8
+        )  # fmt: skip
         for k in ("codes", "keys", "tsdf", "weight", "color"):
             setattr(vol, k, state[k].to(vol.device))
         return vol

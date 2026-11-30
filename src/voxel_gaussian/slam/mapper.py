@@ -43,7 +43,15 @@ class Mapper:
         # min_weight: a voxel counts as surface only once enough frames have seen it.
         self.intrinsics, self.config, self.min_weight = intrinsics, config, tsdf.min_weight
         self.timer = timer or StageTimer()  # stages "keyframe.mapper.*" (see timing.py)
-        self.volume = TSDFVolume(tsdf.voxel, tsdf.block, tsdf.trunc_voxels, tsdf.depth_max, device)
+        self.volume = TSDFVolume.from_config(tsdf, device)  # depth weighting if switched on
+        # Depth noise numbers for the map alignment's weights (map.icp_depth_weighting); they
+        # apply there whether or not fusion itself is weighted (tsdf.depth_weighting).
+        self.depth_weighting = (
+            tsdf.weight_sigma,
+            tsdf.weight_sigma_quad,
+            tsdf.weight_reference,
+            tsdf.weight_floor,
+        )
         # keyframe id -> pose it was fused with. Removing a keyframe from the volume needs
         # exactly that pose, so it is kept even after bundle adjustment moves the keyframe.
         self.pose_when_fused: dict[int, np.ndarray] = {}
@@ -59,6 +67,7 @@ class Mapper:
         # For accepted alignments only: how far ICP moved the keyframe, and how well it fit.
         self.icp_correction_cm: list[float] = []
         self.icp_rms_mm: list[float] = []
+        self.icp_iterations: list[int] = []  # steps per alignment (M8 early stop), all tried
 
     # ------------------------------------------------------------------ fusion
 
@@ -209,7 +218,11 @@ class Mapper:
         alignment = align(
             self.volume, self.scan(keyframe), keyframe.camera_to_world,
             config.icp_iters, config.icp_huber, self.min_weight,
+            self.depth_weighting if config.icp_depth_weighting else None,
+            config.icp_stop, config.icp_stop_deg,
         )  # fmt: skip
+        if alignment is not None:
+            self.icp_iterations.append(alignment["iterations"])
         # Rejected when too little of the scan lands on mapped surface: the keyframe mostly
         # sees new parts of the scene, so the alignment would rest on a few points.
         # (align returns None when fewer than 50 points land on the surface.)
