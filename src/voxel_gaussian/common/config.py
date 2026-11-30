@@ -275,6 +275,12 @@ class TrackerConfig:
     track_by_projection: bool  # attempt 1 against the local map by position (M3)
     projection_wide_px: float  # first round: window around the predicted spot, px
     projection_narrow_px: float  # second round, after the pose correction, px
+    keyframe_dense_link: bool  # M6: dense link at every keyframe (false: dense-tracked only)
+    dense_forces_keyframe: bool  # M6: a dense-tracked frame always becomes a keyframe
+    keyframe_rule: str  # M6: "inliers" (all matches) or "well_seen" (points seen >= 2 times)
+    interpolate_frames: bool  # M6: frames follow both neighbouring keyframes (exported poses)
+    relocalize: bool  # M6: attempt 4, relocalize against every keyframe
+    keep_old_rgbd: bool  # M6: false = only the current keyframe keeps its Open3D image
     reloc_max_distance: float
     reloc_free_after: int
 

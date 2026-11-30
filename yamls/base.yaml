@@ -43,6 +43,17 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
                                      # rounds: wide, correct the pose, narrow); PnP is the backup
     projection_wide_px: 15.0         # first round: window around the predicted spot, px
     projection_narrow_px: 6.0        # second round, after correcting the pose, px
+    # M6, front-end clean-up (defaults = the original behaviour)
+    keyframe_dense_link: true        # dense link at every keyframe; false: only when the frame
+                                     # was dense-tracked (then it is the only precise motion)
+    dense_forces_keyframe: true      # a dense-tracked frame always becomes a keyframe
+    keyframe_rule: inliers           # new keyframe when matches drop below the ratio: inliers
+                                     # (all) or well_seen (only points seen by >= 2 keyframes)
+    interpolate_frames: false        # exported frame poses follow both neighbouring keyframes
+                                     # (blend by time), not rigidly the one they were tracked on
+    relocalize: true                 # attempt 4: relocalize against every keyframe
+    keep_old_rgbd: true              # false: only the current keyframe keeps the Open3D image
+                                     # (rebuilt from colour + depth if an old one is needed)
     reloc_max_distance: 0.5          # relocalized pose must be this close to the last good one, m
     reloc_free_after: 30             # ... unless lost for this many frames (then anywhere)
   ba:                      # local bundle adjustment at each keyframe (GTSAM)

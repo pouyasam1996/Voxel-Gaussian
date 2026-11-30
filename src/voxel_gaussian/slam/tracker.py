@@ -31,6 +31,7 @@ frames.
 
 import time
 
+import cv2
 import numpy as np
 
 from voxel_gaussian.common.camera import Intrinsics
@@ -127,6 +128,8 @@ class Tracker:
             else None,
             "pixel_scale": config.ba.pixel_sigma_scale,
         }
+        if config.tracker.keyframe_rule not in ("inliers", "well_seen"):
+            raise ValueError("slam.tracker.keyframe_rule must be inliers or well_seen")
         if config.share.matcher not in ("descriptor", "combined", "icp"):
             raise ValueError("slam.share.matcher must be descriptor, combined or icp")
         if config.share.enabled:
@@ -203,7 +206,34 @@ class Tracker:
         """(N, 4, 4) camera -> world pose of every frame, with the latest keyframe poses."""
         # Computed now, not stored: bundle adjustment may have moved the keyframes since the
         # frames were tracked, and each frame follows its keyframe.
-        return np.stack([self._pose(frame_index) for frame_index in range(len(self.frames))])
+        if not self.tracker_config.interpolate_frames:
+            return np.stack([self._pose(frame_index) for frame_index in range(len(self.frames))])
+        return np.stack(
+            [self._blended_pose(frame_index) for frame_index in range(len(self.frames))]
+        )
+
+    def _blended_pose(self, frame_index: int) -> np.ndarray:
+        """tracker.interpolate_frames: a frame between keyframes k and k+1 follows both.
+
+        Rigidly attached to k, its pose is pose_a = T_k @ (frame relative to k); attached to
+        k+1, pose_b = T_k+1 @ (frame relative to k+1), that relation stored when k+1 was made.
+        When bundle adjustment later moves k and k+1 differently, pose_a and pose_b differ: the
+        frame takes a blend, weighted by where it sits in time between the two keyframes
+        (t = 0 at k, 1 at k+1). Translation: straight-line blend. Rotation: turn from pose_a's
+        rotation towards pose_b's by the share t of the rotation between them."""
+        record = self.frames[frame_index]
+        pose_a = self._pose(frame_index)
+        if record.next_keyframe_id < 0:  # after the last keyframe: only one neighbour
+            return pose_a
+        keyframe = self.map.keyframes[record.keyframe_id]
+        next_keyframe = self.map.keyframes[record.next_keyframe_id]
+        pose_b = next_keyframe.camera_to_world @ record.camera_to_next
+        t = (frame_index - keyframe.frame) / max(1, next_keyframe.frame - keyframe.frame)
+        rotation_between = cv2.Rodrigues(pose_a[:3, :3].T @ pose_b[:3, :3])[0]
+        blended = np.eye(4)
+        blended[:3, :3] = pose_a[:3, :3] @ cv2.Rodrigues(t * rotation_between)[0]
+        blended[:3, 3] = (1 - t) * pose_a[:3, 3] + t * pose_b[:3, 3]
+        return blended
 
     def keyframe_poses(self) -> tuple[list[int], np.ndarray]:
         """(frame index of each keyframe, (num_keyframes, 4, 4) camera -> world poses)."""
@@ -289,7 +319,7 @@ class Tracker:
 
         # --- Attempt 4: relocalize. Try every keyframe without a prediction; if one
         # works, it becomes the current keyframe.
-        if camera_to_world is None:
+        if camera_to_world is None and self.tracker_config.relocalize:
             with self.timer("frame.relocalize"):
                 camera_to_world, matched_points, inliers = self._relocalize(features)
             status = TrackingStatus.RELOCALIZED
@@ -320,8 +350,16 @@ class Tracker:
         # The first feature-matched frame of a keyframe sets its reference inlier count;
         # a new keyframe is made once later frames match clearly fewer points.
         matched_features = status in (TrackingStatus.PNP, TrackingStatus.PROMOTED)
+        # keyframe_rule well_seen: the same count over points seen by >= 2 keyframes only
+        # (points seen once may be noise or about to be culled; stable points measure overlap)
+        well_seen = sum(
+            1
+            for _, point_id in matched_points
+            if point_id in self.map.points and len(self.map.points[point_id].sightings) >= 2
+        )
         if matched_features and self.current_keyframe.reference_inliers == 0:
             self.current_keyframe.reference_inliers = inliers
+            self.current_keyframe.reference_well_seen = well_seen
 
         # Keep the frame (with its feature-to-map-point matches) in case it becomes a
         # keyframe now, or is promoted later by attempt 3. Dense tracking has no matches.
@@ -333,7 +371,7 @@ class Tracker:
 
         # --- New keyframe? (weak tracking, too few matches, moved or turned too far,
         # or too many frames since the last one; see _needs_keyframe)
-        if self._needs_keyframe(candidate, status, inliers):
+        if self._needs_keyframe(candidate, status, inliers, well_seen):
             self._promote(candidate)
             # Making the keyframe may move its pose (dense link, map reuse, bundle
             # adjustment): predict the next frame from where it ended up, not from where
@@ -451,7 +489,7 @@ class Tracker:
         # expressed in the keyframe's frame, then convert the result back to world.
         success, camera_to_keyframe, _ = self.dense_odometry.align(
             self.dense_odometry.rgbd(color, depth),
-            keyframe.rgbd,
+            self._rgbd(keyframe),
             np.linalg.inv(keyframe.camera_to_world) @ predicted_pose,
         )
         camera_to_world = keyframe.camera_to_world @ camera_to_keyframe
@@ -459,6 +497,13 @@ class Tracker:
         if success and self._plausible(camera_to_world, predicted_pose):
             return camera_to_world
         return None
+
+    def _rgbd(self, keyframe: Keyframe):
+        """The keyframe's Open3D RGB-D image, rebuilt from its colour and depth if it was
+        dropped (tracker.keep_old_rgbd false) and the keyframe is needed again (relocalized)."""
+        if keyframe.rgbd is None:
+            keyframe.rgbd = self.dense_odometry.rgbd(keyframe.color, keyframe.depth)
+        return keyframe.rgbd
 
     def _relocalize(self, features: Features):
         """Lost: try every keyframe with no prediction; keep the one with the most inliers.
@@ -495,16 +540,29 @@ class Tracker:
             self.current_keyframe = best_keyframe
         return best_pose, best_matches, best_inliers
 
-    def _needs_keyframe(self, candidate: Candidate, status: TrackingStatus, inliers: int) -> bool:
+    def _needs_keyframe(
+        self, candidate: Candidate, status: TrackingStatus, inliers: int, well_seen: int = 0
+    ) -> bool:
         """True if the tracked frame should become the next keyframe."""
         keyframe, rules = self.current_keyframe, self.tracker_config
         distance, angle = pose_change(keyframe.camera_to_world, candidate.camera_to_world)
+        # tracker.dense_forces_keyframe false: a dense-tracked frame becomes a keyframe only
+        # through the other rules (dense tracking often recovers on its own next frame)
+        forcing = (
+            (TrackingStatus.DENSE, TrackingStatus.RELOCALIZED)
+            if rules.dense_forces_keyframe
+            else (TrackingStatus.RELOCALIZED,)
+        )
+        if rules.keyframe_rule == "well_seen":
+            matches, reference = well_seen, keyframe.reference_well_seen
+        else:
+            matches, reference = inliers, keyframe.reference_inliers
         return (
             # features failed (dense) or the camera just came back (reloc): get a fresh
             # reference so the next frames can match features again
-            status in (TrackingStatus.DENSE, TrackingStatus.RELOCALIZED)
+            status in forcing
             # clearly fewer matches than the keyframe's first frame had: view is drifting away
-            or inliers < rules.keyframe_min_inlier_ratio * keyframe.reference_inliers
+            or matches < rules.keyframe_min_inlier_ratio * reference
             # moved or turned too far from the keyframe
             or distance > rules.keyframe_max_translation
             or angle > rules.keyframe_max_rotation_deg
@@ -544,10 +602,14 @@ class Tracker:
         # tracking) that also sets the new keyframe's pose. Bundle adjustment uses it as a
         # spring between the two keyframes. Rejected if it jumped too far from the tracked pose.
         previous = self.current_keyframe
-        if previous is not None:
+        # tracker.keyframe_dense_link false: only when the frame was dense-tracked (no feature
+        # matches), where it is the only precise motion; feature-tracked keyframes keep their
+        # tracked pose and bundle adjustment gets no link for them.
+        wants_link = self.tracker_config.keyframe_dense_link or not candidate.matched_points
+        if previous is not None and wants_link:
             with timer("keyframe.dense_link"):
                 success, relative_pose, information = self.dense_odometry.align(
-                    keyframe.rgbd, previous.rgbd,
+                    keyframe.rgbd, self._rgbd(previous),
                     np.linalg.inv(previous.camera_to_world) @ candidate.camera_to_world,
                     self.tracker_config.keyframe_dense_iterations,
                 )  # fmt: skip
@@ -683,6 +745,19 @@ class Tracker:
         if self.config.points.merge or self.config.points.cull:
             with timer("keyframe.points"):
                 self._maintain_points(keyframe)
+        if previous is not None:
+            # tracker.interpolate_frames: the frames between the previous keyframe and this one
+            # also remember where they are relative to this one (poses as they stand now)
+            if self.tracker_config.interpolate_frames:
+                world_to_new = np.linalg.inv(keyframe.camera_to_world)
+                for frame_index in range(previous.frame + 1, candidate.index):
+                    record = self.frames[frame_index]
+                    if record.keyframe_id == previous.id:
+                        record.next_keyframe_id = keyframe.id
+                        record.camera_to_next = world_to_new @ self._pose(frame_index)
+            # tracker.keep_old_rgbd false: only the current keyframe needs its Open3D image
+            if not self.tracker_config.keep_old_rgbd:
+                previous.rgbd = None
         self.keyframe_ms.append((time.perf_counter() - start_time) * 1000)
 
     def finish(self) -> None:

@@ -69,6 +69,7 @@ class Keyframe:
     point_ids: np.ndarray  # (N,) map point of each feature, -1 = none
     rgbd: object  # Open3D RGB-D image
     reference_inliers: int = 0  # inliers of the first frame tracked against it (keyframe rule)
+    reference_well_seen: int = 0  # the same, counting only points seen by >= 2 keyframes
     color: np.ndarray | None = None  # (H, W, 3) uint8, kept for fusing into the voxel map
     depth: np.ndarray | None = None  # (H, W) metres
 
@@ -93,6 +94,10 @@ class FrameRecord:
     keyframe_id: int  # keyframe the pose is stored against
     camera_to_keyframe: np.ndarray  # pose relative to that keyframe
     status: TrackingStatus
+    # tracker.interpolate_frames: the next keyframe and the pose relative to it, set when that
+    # keyframe is made (-1 / None until then)
+    next_keyframe_id: int = -1
+    camera_to_next: np.ndarray | None = None
 
 
 @dataclass
