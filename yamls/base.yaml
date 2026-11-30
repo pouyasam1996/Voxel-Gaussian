@@ -53,6 +53,14 @@ slam:                      # camera poses from scratch (scripts/run_odometry.py)
                              # sensor: 0.0007 tuned on Replica; TUM in yamls/experiments/tum.yaml
     max_fixed_keyframes: 20  # anchor keyframes kept (those sharing the most points); speed cap
     depth_check: false     # after each solve: depth and pixel error by distance (measurement only)
+    depth_model: virtual   # virtual: depth as a virtual pixel u_R with the pixel noise (its depth
+                           # noise grows with depth^2, size set by baseline). explicit: depth gets
+                           # its own noise sigma_z = depth_sigma + depth_sigma_quad * depth^2, used
+                           # the same way in bundle adjustment, tracking refinement and the guards
+    depth_sigma: 0.001     # explicit: constant part of the depth noise, m (Replica: rendered depth)
+    depth_sigma_quad: 0.0  # explicit: part growing with depth^2, 1/m (TUM: experiments file)
+    pixel_sigma_scale: 1.0 # pixel noise = this * scale_factor^level; the depth check measured
+                           # errors about half the assumed size: 0.5 is the value to try
   reuse:                   # coming back to mapped areas ("light loop closure"), at each keyframe
     enabled: true          # only with bundle adjustment on
     skip_recent: 20        # keyframes this recent are ordinary neighbours, not revisits

@@ -89,7 +89,7 @@ class LocalBA:
     def pixel_sigma(self, pyramid_level: int) -> float:
         """Pixel noise of a feature found at a pyramid level (scale_factor^level)."""
         # A feature found on a smaller image covers more original pixels, so it is less precise.
-        return self.scale_factor**pyramid_level
+        return self.scale_factor**pyramid_level * self.config.pixel_sigma_scale
 
     def _sighting_noise(self, pyramid_level: int):
         """Robust (Huber) 3D stereo noise model for a pyramid level, cached."""
@@ -102,6 +102,32 @@ class LocalBA:
                 self.huber, gaussian
             )
         return self.noise_by_level[pyramid_level]
+
+    def depth_sigma(self, depth: float) -> float:
+        """ba.depth_model = explicit: the sensor's depth noise at a depth, m."""
+        return self.config.depth_sigma + self.config.depth_sigma_quad * depth**2
+
+    def _explicit_noise(self, pyramid_level: int, depth: float):
+        """ba.depth_model = explicit: Huber noise model of one sighting, and its information.
+
+        The measurement is (u_L, u_R, v) with u_R = u_L - fx b / depth. Independent noise on
+        u, v (pixel sigma s_p) and depth (sigma_z) gives, for (u_L, u_R, v):
+            var(u_L) = s_p^2,  var(v) = s_p^2,  var(u_R) = s_p^2 + s_d^2,  cov(u_L, u_R) = s_p^2
+        with s_d = fx b sigma_z / depth^2 the disparity noise: u_R moves with u_L (same pixel)
+        plus whatever the depth error adds. Example, fx b = 41 px (fx 517, b 0.08), s_p = 1:
+        at 1 m with sigma_z 2 mm, s_d = 0.08 px; at 3 m with sigma_z 2.5 cm, s_d = 0.11 px.
+        Returns (robust noise model, 3x3 information = inverse covariance, same order)."""
+        pixel_variance = self.pixel_sigma(pyramid_level) ** 2
+        disparity_sigma = self.focal_times_baseline * self.depth_sigma(depth) / depth**2
+        covariance = np.array(
+            [
+                [pixel_variance, pixel_variance, 0.0],
+                [pixel_variance, pixel_variance + disparity_sigma**2, 0.0],
+                [0.0, 0.0, pixel_variance],
+            ]
+        )
+        gaussian = gtsam.noiseModel.Gaussian.Covariance(covariance)
+        return gtsam.noiseModel.Robust.Create(self.huber, gaussian), np.linalg.inv(covariance)
 
     def _link_noise(self, relative_pose: np.ndarray, information: np.ndarray):
         """Open3D's information matrix -> GTSAM noise model (rescaled, frame changed)."""
@@ -235,9 +261,13 @@ class LocalBA:
                 # Outlier sightings: error in noise units (squared) above chi2. unwhitenedError
                 # is the raw pixel gap (no Huber), so it measures how wrong the sighting really is.
                 outliers = []
-                for factor, point_id, keyframe_id, pyramid_level in sightings:
-                    error = factor.unwhitenedError(result) / self.pixel_sigma(pyramid_level)
-                    if error @ error > config.chi2:
+                for factor, point_id, keyframe_id, pyramid_level, information in sightings:
+                    error = factor.unwhitenedError(result)
+                    if information is None:  # virtual model: the same noise on all three
+                        squared = error @ error / self.pixel_sigma(pyramid_level) ** 2
+                    else:  # explicit model: the sighting's own covariance
+                        squared = error @ information @ error
+                    if squared > config.chi2:
                         outliers.append((point_id, keyframe_id))
                 for point_id, keyframe_id in outliers:
                     slam_map.forget(point_id, keyframe_id)
@@ -298,7 +328,7 @@ class LocalBA:
         """
         intrinsics, focal_times_baseline = self.intrinsics, self.focal_times_baseline
         poses: dict[int, np.ndarray] = {}  # world -> camera per keyframe, read once
-        for factor, point_id, keyframe_id, pyramid_level in sightings:
+        for factor, point_id, keyframe_id, pyramid_level, _ in sightings:
             point = slam_map.points.get(point_id)
             if point is None or keyframe_id not in point.sightings:  # removed as an outlier
                 continue
@@ -331,7 +361,11 @@ class LocalBA:
             sums = self.depth_sums[band]
             sums["count"] += 1
             sums["depth_error2"] += (z - measured_depth) ** 2
-            sums["depth_sigma2"] += (pixel_sigma * measured_depth**2 / focal_times_baseline) ** 2
+            if self.config.depth_model == "explicit":  # the sensor model's sigma_z
+                assumed_depth_sigma = self.depth_sigma(measured_depth)
+            else:  # what the virtual pixel u_R implies
+                assumed_depth_sigma = pixel_sigma * measured_depth**2 / focal_times_baseline
+            sums["depth_sigma2"] += assumed_depth_sigma**2
             sums["pixel_error2"] += float(pixel_error @ pixel_error) / 2  # per direction (u, v)
             sums["pixel_sigma2"] += pixel_sigma**2
 
@@ -358,7 +392,7 @@ class LocalBA:
         """Factor graph and initial values for the window: sightings, dense links, anchors.
 
         Returns (graph, initial_values, sightings); sightings are (factor, point id, keyframe
-        id, pyramid level), used afterwards to find and drop outliers.
+        id, pyramid level, information or None), used afterwards to find and drop outliers.
         """
         graph, initial_values, sightings = gtsam.NonlinearFactorGraph(), gtsam.Values(), []
 
@@ -381,17 +415,23 @@ class LocalBA:
                 u, v = features.pixels[feature_index]
                 depth = features.depth[feature_index]
                 pyramid_level = int(features.pyramid_level[feature_index])
+                # Noise: per pyramid level (virtual model), or per sighting (explicit model,
+                # depends on its depth); information is None for the virtual model.
+                if self.config.depth_model == "explicit":
+                    noise, information = self._explicit_noise(pyramid_level, float(depth))
+                else:
+                    noise, information = self._sighting_noise(pyramid_level), None
                 # Measurement (u, u_R, v): u_R = u - fx * b / depth is where the virtual right
                 # camera would see the point.
                 factor = gtsam.GenericStereoFactor3D(
                     gtsam.StereoPoint2(u, u - self.focal_times_baseline / depth, v),
-                    self._sighting_noise(pyramid_level),
+                    noise,
                     pose_key(keyframe_id),
                     point_key(point_id),
                     self.stereo_calibration,
                 )
                 graph.add(factor)
-                sightings.append((factor, point_id, keyframe_id, pyramid_level))
+                sightings.append((factor, point_id, keyframe_id, pyramid_level, information))
 
         # Dense links between consecutive keyframes, if enabled. Only links with both ends in
         # this solve, and not both anchored (a spring between two fixed poses changes nothing).

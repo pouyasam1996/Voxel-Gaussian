@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from voxel_gaussian.common.camera import Intrinsics
-from voxel_gaussian.slam.features import stereo_residuals
+from voxel_gaussian.slam.features import disparity_variance, stereo_residuals
 from voxel_gaussian.slam.schema import Features
 from voxel_gaussian.tsdf.lookup import sample
 
@@ -153,6 +153,8 @@ def joint_refine(
     surface_sigma: float,
     surface_huber: float,
     iterations: int = 5,
+    depth_noise: tuple[float, float] | None = None,
+    pixel_scale: float = 1.0,
 ) -> np.ndarray:
     """Pose (world -> camera) that fits the feature matches AND the voxel-map surface.
 
@@ -173,7 +175,19 @@ def joint_refine(
     focal_x, focal_y = intrinsics.fx, intrinsics.fy
     focal_times_baseline = focal_x * baseline
     has_depth = features.depth > 0
-    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2
+    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2 * pixel_scale**2
+    # per-row variances (u, v, third row): virtual model u_R, explicit model the disparity
+    if depth_noise is None:
+        row_variance = np.stack([noise_variance] * 3, 1)
+    else:
+        row_variance = np.stack(
+            [
+                noise_variance,
+                noise_variance,
+                disparity_variance(features, focal_times_baseline, depth_noise),
+            ],
+            1,
+        )
 
     def huber(squared: np.ndarray, threshold_squared: float):
         """(robust cost per item, weight per item) for squared errors in noise units."""
@@ -192,8 +206,9 @@ def joint_refine(
     def evaluate(pose: np.ndarray):
         """Everything Gauss-Newton needs at a pose; None if a matched point is behind it."""
         camera_points, residuals, squared_error, behind = stereo_residuals(
-            pose, world_points, features, intrinsics, baseline, pyramid_scale
-        )
+            pose, world_points, features, intrinsics, baseline, pyramid_scale,
+            depth_noise, pixel_scale,
+        )  # fmt: skip
         if np.any(behind):
             return None
         feature_cost, feature_weight = huber(squared_error, huber_threshold_squared)
@@ -231,9 +246,14 @@ def joint_refine(
         motion_jacobian[:, 1, 2], motion_jacobian[:, 2, 0], motion_jacobian[:, 2, 1] = x, y, -x
         motion_jacobian[:, :, 3:] = np.eye(3)
         jacobian = projection_jacobian @ motion_jacobian
-        weights = feature_weight / noise_variance
-        hessian = np.einsum("n,nij,nik->jk", weights, jacobian, jacobian)
-        gradient = np.einsum("n,nij,ni->j", weights, jacobian, residuals)
+        rows, row_residuals = jacobian, residuals
+        if depth_noise is not None:  # explicit model: third row is the disparity u - u_R
+            rows, row_residuals = jacobian.copy(), residuals.copy()
+            rows[:, 2, :] = jacobian[:, 0, :] - jacobian[:, 2, :]
+            row_residuals[:, 2] = residuals[:, 0] - residuals[:, 2]
+        row_weights = feature_weight[:, None] / row_variance
+        hessian = np.einsum("nr,nri,nrj->ij", row_weights, rows, rows)
+        gradient = np.einsum("nr,nri,nr->i", row_weights, rows, row_residuals)
         # --- surface part: gap change per (turn, shift), in units of surface_sigma
         normals_camera = normals_world @ pose[:3, :3].T  # world -> camera rotation
         surface_jacobian = (

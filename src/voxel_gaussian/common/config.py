@@ -288,6 +288,10 @@ class LocalBAConfig:
     dense_link_sigma: float
     max_fixed_keyframes: int
     depth_check: bool  # measure depth and pixel errors after each solve (results.yaml)
+    depth_model: str  # "virtual" (depth as a virtual pixel u_R) or "explicit" (sigma_z model)
+    depth_sigma: float  # explicit: sigma_z = depth_sigma + depth_sigma_quad * depth^2, m
+    depth_sigma_quad: float  # explicit: the part that grows with depth^2, 1/m
+    pixel_sigma_scale: float  # pixel noise = pixel_sigma_scale * scale_factor^level, px
 
 
 @dataclass

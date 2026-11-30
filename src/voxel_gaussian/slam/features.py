@@ -165,6 +165,25 @@ def hamming_distances(descriptors_a: np.ndarray, descriptors_b: np.ndarray) -> n
     return bits_a @ (1 - bits_b).T + (1 - bits_a) @ bits_b.T
 
 
+def disparity_variance(
+    features: Features, focal_times_baseline: float, depth_noise: tuple[float, float]
+) -> np.ndarray:
+    """Explicit depth model (ba.depth_model = explicit): variance of each feature's disparity.
+
+    The sensor's depth noise is sigma_z = a + b * depth^2 (a, b = depth_noise; it grows with
+    the square of the distance on Kinect-type sensors). Disparity is fx * b / depth, so a depth
+    error dz changes it by fx * b * dz / depth^2: sigma_disparity = fx * b * sigma_z / depth^2.
+    The virtual baseline b appears in both the disparity and its sigma, so it cancels in the
+    weighted error: the result no longer depends on it. Features without depth: infinite
+    (they have no disparity measurement)."""
+    depth = features.depth
+    has_depth = depth > 0
+    safe_depth = np.where(has_depth, depth, 1.0)
+    depth_sigma = depth_noise[0] + depth_noise[1] * safe_depth**2
+    sigma = focal_times_baseline * depth_sigma / safe_depth**2
+    return np.where(has_depth, sigma**2, np.inf)
+
+
 def stereo_residuals(
     world_to_camera: np.ndarray,
     world_points: np.ndarray,
@@ -172,6 +191,8 @@ def stereo_residuals(
     intrinsics: Intrinsics,
     baseline: float,
     pyramid_scale: float,
+    depth_noise: tuple[float, float] | None = None,
+    pixel_scale: float = 1.0,
 ):
     """The bundle adjustment measurement of each matched feature at a pose, map points fixed.
 
@@ -180,6 +201,13 @@ def stereo_residuals(
     without depth keep only (u, v). Returns (camera points, residuals (N, 3), squared error in
     noise units (N,), behind (N,) = point at or behind the camera: its residual is meaningless).
     Used by refine_pose_with_depth and by the check of shared old points (tracker).
+
+    Noise. Pixel noise: pixel_scale * pyramid_scale^level (coarser pyramid levels are less
+    precise). Depth, with depth_noise None (ba.depth_model = virtual): the same pixel noise on
+    u_R, so the depth noise this implies grows with depth^2 at a size set by the baseline.
+    With depth_noise = (a, b) (explicit): the disparity u - u_R gets its own noise from
+    sigma_z = a + b * depth^2 (disparity_variance), independent of u and v; the squared error
+    is then (r_u^2 + r_v^2) / pixel variance + (r_u - r_uR)^2 / disparity variance.
     """
     focal_x, focal_y = intrinsics.fx, intrinsics.fy
     centre_x, centre_y = intrinsics.cx, intrinsics.cy
@@ -197,7 +225,7 @@ def stereo_residuals(
         1,
     )
     # Features found on coarser pyramid levels are located less precisely.
-    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2
+    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2 * pixel_scale**2
     # Where the map points are in the camera (x, y, z: camera axes, z = depth).
     camera_points = world_points @ world_to_camera[:3, :3].T + world_to_camera[:3, 3]
     x, y, z = camera_points.T
@@ -215,7 +243,16 @@ def stereo_residuals(
         - measured_u_v_right
     )
     residuals[~has_depth, 2] = 0.0  # no u_R measurement
-    squared_error = (residuals**2).sum(1) / noise_variance
+    if depth_noise is None:  # virtual model: the same pixel noise on u, v and u_R
+        squared_error = (residuals**2).sum(1) / noise_variance
+    else:  # explicit model: pixel noise on u, v; the sensor's depth noise on the disparity
+        disparity_error = residuals[:, 0] - residuals[:, 2]  # predicted - measured u - u_R
+        squared_error = (residuals[:, 0] ** 2 + residuals[:, 1] ** 2) / noise_variance + np.where(
+            has_depth,
+            disparity_error**2
+            / disparity_variance(features, focal_times_baseline, depth_noise),
+            0.0,
+        )
     return camera_points, residuals, squared_error, behind
 
 
@@ -228,6 +265,8 @@ def refine_pose_with_depth(
     pyramid_scale: float,
     huber_threshold_squared: float,
     iterations: int = 5,
+    depth_noise: tuple[float, float] | None = None,
+    pixel_scale: float = 1.0,
 ) -> tuple[np.ndarray, int]:
     """Pose-only refinement with the same measurement as bundle adjustment, map points fixed.
 
@@ -240,6 +279,9 @@ def refine_pose_with_depth(
 
     A step is kept only if it doesn't raise the robust cost (otherwise it is halved, up to 3
     times). Returns (world_to_camera, number of rejected step lengths).
+
+    depth_noise, pixel_scale: the noise model, as in stereo_residuals. With depth_noise set, the
+    third measurement is the disparity u - u_R (residual r_u - r_uR) with its own variance.
     """
     focal_x, focal_y = intrinsics.fx, intrinsics.fy
     # A point at depth d appears focal_times_baseline / d pixels further left in the
@@ -247,13 +289,23 @@ def refine_pose_with_depth(
     focal_times_baseline = focal_x * baseline
     has_depth = features.depth > 0
     # Features found on coarser pyramid levels are located less precisely.
-    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2
+    noise_variance = (pyramid_scale ** features.pyramid_level.astype(float)) ** 2 * pixel_scale**2
+    if depth_noise is not None:  # explicit model: each row's variance (u, v, disparity)
+        row_variance = np.stack(
+            [
+                noise_variance,
+                noise_variance,
+                disparity_variance(features, focal_times_baseline, depth_noise),
+            ],
+            1,
+        )
 
     def robust_residuals(world_to_camera_estimate: np.ndarray):
         """Camera points, residuals and robust cost at a pose; None if a point is behind it."""
         camera_points, residuals, squared_error, behind = stereo_residuals(
-            world_to_camera_estimate, world_points, features, intrinsics, baseline, pyramid_scale
-        )
+            world_to_camera_estimate, world_points, features, intrinsics, baseline,
+            pyramid_scale, depth_noise, pixel_scale,
+        )  # fmt: skip
         if np.any(behind):  # a point behind the camera: this pose is wrong
             return None
         # Robust cost: the sum the Huber weights below minimise. Each feature's squared error
@@ -310,8 +362,19 @@ def refine_pose_with_depth(
             / noise_variance
         )
         # Gauss-Newton: solve the weighted 6x6 normal equations for the update.
-        hessian = np.einsum("n,nij,nik->jk", huber_weights, jacobian, jacobian)
-        gradient = np.einsum("n,nij,ni->j", huber_weights, jacobian, residuals)
+        if depth_noise is None:  # virtual model: one weight for all three rows of a feature
+            hessian = np.einsum("n,nij,nik->jk", huber_weights, jacobian, jacobian)
+            gradient = np.einsum("n,nij,ni->j", huber_weights, jacobian, residuals)
+        else:
+            # explicit model: rows (u, v, disparity = u - u_R), each with its own variance;
+            # rows of features without depth get weight 0 (infinite variance)
+            rows = jacobian.copy()
+            rows[:, 2, :] = jacobian[:, 0, :] - jacobian[:, 2, :]
+            row_residuals = residuals.copy()
+            row_residuals[:, 2] = residuals[:, 0] - residuals[:, 2]
+            row_weights = (huber_weights * noise_variance)[:, None] / row_variance
+            hessian = np.einsum("nr,nri,nrj->ij", row_weights, rows, rows)
+            gradient = np.einsum("nr,nri,nr->i", row_weights, rows, row_residuals)
         pose_update = -np.linalg.solve(hessian + 1e-9 * np.eye(6), gradient)  # (turn, shift)
 
         # Gauss-Newton treats the error as a bowl and jumps to its bottom; where that picture

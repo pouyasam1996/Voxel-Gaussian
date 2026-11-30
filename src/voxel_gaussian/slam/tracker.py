@@ -116,6 +116,17 @@ class Tracker:
         # only one may run, and the comparison between them stays clean.
         # Sharing points by position (_share_by_position) replaces both the old reuse and the
         # descriptor-first sharing with neighbours (_fuse_points): one way to find points.
+        # Noise model for every pixel + depth measurement outside bundle adjustment (tracking
+        # refinement, the share guards, tracking by projection), the same as bundle
+        # adjustment's (ba.depth_model): passed as keyword arguments to features.py's functions.
+        if config.ba.depth_model not in ("virtual", "explicit"):
+            raise ValueError("slam.ba.depth_model must be virtual or explicit")
+        self.noise_model = {
+            "depth_noise": (config.ba.depth_sigma, config.ba.depth_sigma_quad)
+            if config.ba.depth_model == "explicit"
+            else None,
+            "pixel_scale": config.ba.pixel_sigma_scale,
+        }
         if config.share.matcher not in ("descriptor", "combined", "icp"):
             raise ValueError("slam.share.matcher must be descriptor, combined or icp")
         if config.share.enabled:
@@ -407,6 +418,7 @@ class Tracker:
                     world_to_camera, world_points[inlier_indices],
                     features.subset(frame_indices[inlier_indices]), self.intrinsics,
                     self.config.ba.baseline, orb_config.scale_factor, self.config.ba.chi2,
+                    **self.noise_model,
                 )  # fmt: skip
                 self.refine_rejected_steps += rejected_steps
         camera_to_world = np.linalg.inv(world_to_camera)
@@ -761,11 +773,12 @@ class Tracker:
             ba_config, scale = self.config.ba, self.config.orb.scale_factor
             pose_from_old, _ = refine_pose_with_depth(
                 world_to_camera, world_points, old_features, intrinsics,
-                ba_config.baseline, scale, ba_config.chi2,
+                ba_config.baseline, scale, ba_config.chi2, **self.noise_model,
             )  # fmt: skip
             _, _, squared_error, behind = stereo_residuals(
-                pose_from_old, world_points, old_features, intrinsics, ba_config.baseline, scale
-            )
+                pose_from_old, world_points, old_features, intrinsics, ba_config.baseline, scale,
+                **self.noise_model,
+            )  # fmt: skip
             agree_with_pose = ~behind & (squared_error <= ba_config.chi2)
             kept_old = [pair for pair, ok in zip(old_pairs, agree_with_pose, strict=True) if ok]
             stats["old_detached_error"] += len(old_pairs) - len(kept_old)
@@ -915,15 +928,17 @@ class Tracker:
                 ba_config.baseline, scale, ba_config.chi2,
                 self.mapper.volume, self.mapper.scan(keyframe), self.mapper.min_weight,
                 self.config.share.surface_sigma, self.config.map.icp_huber,
+                **self.noise_model,
             )  # fmt: skip
         else:
             pose, _ = refine_pose_with_depth(
                 world_to_camera, world_points, matched, self.intrinsics,
-                ba_config.baseline, scale, ba_config.chi2,
+                ba_config.baseline, scale, ba_config.chi2, **self.noise_model,
             )  # fmt: skip
         _, _, squared_error, behind = stereo_residuals(
-            pose, world_points, matched, self.intrinsics, ba_config.baseline, scale
-        )
+            pose, world_points, matched, self.intrinsics, ba_config.baseline, scale,
+            **self.noise_model,
+        )  # fmt: skip
         return pose, ~behind & (squared_error <= ba_config.chi2)
 
     def _share_icp(self, keyframe: Keyframe, voxel_link: dict | None) -> None:
@@ -1059,7 +1074,7 @@ class Tracker:
             ba_config, scale = self.config.ba, self.config.orb.scale_factor
             _, _, squared_error, behind = stereo_residuals(
                 world_to_camera_old, world_points, features.subset(feature_indices),
-                self.intrinsics, ba_config.baseline, scale,
+                self.intrinsics, ba_config.baseline, scale, **self.noise_model,
             )  # fmt: skip
             agree = ~behind & (squared_error <= ba_config.chi2)
             kept_old = [pair for pair, ok in zip(old_pairs, agree, strict=True) if ok]
