@@ -79,3 +79,43 @@ def save_ply(path, points, colors=None, normals=None):
     with path.open("wb") as f:
         f.write(("\n".join(lines) + "\n").encode("ascii"))
         f.write(data.tobytes())
+
+
+PLY_TYPES = {"float": "<f4", "double": "<f8", "uchar": "u1", "int": "<i4", "uint": "<u4"}
+
+
+def load_ply(path):
+    """Read a binary little-endian point PLY: surface points saved by save_ply, or by
+    voxel-slam's scripts/benchmark_fine_to_coarse.py (one extra property per point,
+    voxel_size: the voxel size in metres of the map level each point came from).
+
+    Returns (points (P, 3), colours (P, 3) in [0, 1], normals (P, 3), voxel sizes (P,) or
+    None), float32 tensors on the CPU. Normals are as saved; a point whose normal could not be
+    computed has (0, 0, 0)."""
+    with Path(path).open("rb") as f:
+        if f.readline().strip() != b"ply":
+            raise ValueError(f"{path} is not a PLY file")
+        count, fields, in_vertex = 0, [], False
+        while (line := f.readline().decode("ascii").strip()) != "end_header":
+            words = line.split()
+            if words[:1] == ["format"] and words[1] != "binary_little_endian":
+                raise ValueError(f"{path}: only binary_little_endian PLY is read, got {words[1]}")
+            if words[:2] == ["element", "vertex"]:
+                count, in_vertex = int(words[2]), True
+            elif words[:1] == ["element"]:
+                in_vertex = False
+            elif words[:1] == ["property"] and in_vertex:
+                fields.append((words[2], PLY_TYPES[words[1]]))
+        dtype = np.dtype(fields)
+        vertices = np.frombuffer(f.read(count * dtype.itemsize), dtype=dtype, count=count)
+
+    def columns(*names):
+        return torch.from_numpy(np.stack([vertices[n].astype(np.float32) for n in names], -1))
+
+    points = columns("x", "y", "z")
+    colors = columns("red", "green", "blue") / 255.0
+    normals = columns("nx", "ny", "nz")
+    sizes = None
+    if "voxel_size" in vertices.dtype.names:
+        sizes = torch.from_numpy(vertices["voxel_size"].astype(np.float32))
+    return points, colors, normals, sizes

@@ -2,12 +2,21 @@
 
 Every blob is projected to a 2D ellipse, sorted near to far, and blended front to back:
     colour(pixel) = sum_k  c_k * a_k * prod_{j<k} (1 - a_j)
-where a_k = opacity_k * exp(-d^T Sigma2D^-1 d / 2) and d = pixel - blob centre on screen.
+where a_k = opacity_k * exp(-q^(p/2) / 2), q = d^T Sigma2D^-1 d, d = pixel - blob centre on screen.
 Depth is blended the same way with each blob's depth instead of its colour.
 
+Kernel (kernel_power p):
+  p = 2   the usual Gaussian, exp(-q / 2).
+  p = 4   flat top, exp(-q^2 / 2): nearly opaque out to about one spread, then a fast drop.
+          Blobs on a grid (one per voxel) cover their cell with less spill into neighbours
+          than Gaussians wide enough to leave no gaps (Replica room0, fine-to-coarse map,
+          width 0.9 voxel: +0.9 dB before training, ~+0.85 dB over 150 training steps).
+  The reach (how far a blob stays above 1/255) shrinks with p: 3.3 spreads for p = 2,
+  1.8 for p = 4 (opacity 0.99), so a flat-top blob meets fewer tiles.
+
 Doing that for every blob at every pixel needs (blobs x pixels) tables, far too much memory.
-A blob is a few pixels wide and invisible (alpha < 1/255) beyond about 3.3 spreads from its
-centre, so only what is visible is computed:
+A blob is a few pixels wide and invisible (alpha < 1/255) beyond its reach (about 3.3 spreads
+from its centre for a Gaussian), so only what is visible is computed:
   1. project   blobs -> 2D ellipses (project_blobs)
   2. pairs     cut the image into 16 x 16 tiles; one (blob, tile) pair per tile a blob reaches,
                sorted by tile, then near -> far
@@ -67,6 +76,7 @@ def render_tiled(
     light_eps: float = 1e-3,
     depth_mode: str = "center",
     max_slope: float = 0.05,
+    kernel_power: float = 2.0,
 ):
     """means (N, 3), quats (N, 4), scales (N, 3), colors (N, 3) in [0, 1], opacities (N,).
     Returns image (H, W, 3), depth (H, W), alpha (H, W), info.
@@ -76,7 +86,11 @@ def render_tiled(
     light_eps   a tile skips later passes once every pixel has less light left than this
     info        what densification and the printout need: ids, mean2d (from project_blobs),
                 visible (blobs drawn), pairs, passes
+    kernel_power  p of the kernel exp(-q^(p/2) / 2): 2 = Gaussian, 4 = flat top; at least 2
+                (below 2 the kernel has a cusp at the centre and an infinite gradient there)
     """
+    if kernel_power < 2:
+        raise ValueError(f"kernel_power must be at least 2, got {kernel_power}")
     h, w = cam.height, cam.width
     nx, ny = math.ceil(w / TILE), math.ceil(h / TILE)
     if background is None:
@@ -90,10 +104,10 @@ def render_tiled(
     elif depth_mode != "center":
         raise ValueError(f"depth_mode must be center or plane, got {depth_mode!r}")
 
-    blob, tile = make_pairs(mean2d, z, cov, opacities, nx, ny)
+    blob, tile = make_pairs(mean2d, z, cov, opacities, nx, ny, kernel_power)
     color, depth, light, drawn, passes = blend_pairs(
         blob, tile, mean2d, inv, colors, opacities, z, nx, ny, buckets, budget_mb, light_eps,
-        slope,
+        slope, kernel_power,
     )  # fmt: skip
 
     def to_image(x):  # (tiles, PIX, ...) -> (H, W, ...)
@@ -155,22 +169,26 @@ def depth_slopes(means, quats, scales, cam: Camera, max_slope: float):
     return torch.stack([gu, gv], dim=-1).clamp(-max_slope, max_slope)
 
 
-def blob_reach(opacities):
+def blob_reach(opacities, kernel_power: float = 2.0):
     """k^2, where k = how many spreads from its centre a blob fades below 1/255.
 
-    opacity * exp(-k^2 / 2) = 1/255  ->  k^2 = 2 ln(255 * opacity). Negative for blobs that
-    are invisible everywhere. Strong blobs reach about 3.3 spreads, faint ones less.
+    opacity * exp(-(k^2)^(p/2) / 2) = 1/255  ->  k^2 = (2 ln(255 * opacity))^(2/p).
+    Negative for blobs that are invisible everywhere. Strong blobs reach about 3.3 spreads for
+    p = 2 (Gaussian), 1.8 for p = 4 (flat top); faint ones less.
     """
-    return 2 * torch.log(opacities / MIN_ALPHA)
+    k2 = 2 * torch.log(opacities / MIN_ALPHA)
+    if kernel_power == 2:
+        return k2
+    return torch.where(k2 > 0, k2.clamp(min=0) ** (2 / kernel_power), k2)
 
 
 @torch.no_grad()
-def make_pairs(mean2d, z, cov, opacities, nx, ny):
+def make_pairs(mean2d, z, cov, opacities, nx, ny, kernel_power: float = 2.0):
     """Step 2: one (blob, tile) pair for every tile a blob reaches, sorted by tile, then near -> far."""
     a, b, c = cov
     n = len(z)
     widest = 0.5 * (a + c) + torch.sqrt(0.25 * (a - c) ** 2 + b * b)  # largest variance
-    k2 = blob_reach(opacities)
+    k2 = blob_reach(opacities, kernel_power)
     r = torch.sqrt(k2.clamp(min=0) * widest)  # radius in pixels
 
     # Range of tiles covered by the square (centre +- r).
@@ -200,12 +218,13 @@ def make_pairs(mean2d, z, cov, opacities, nx, ny):
 
 def blend_pairs(
     blob, tile, mean2d, inv, colors, opacities, z, nx, ny, buckets, budget_mb, light_eps,
-    slope=None,
+    slope=None, kernel_power: float = 2.0,
 ):  # fmt: skip
     """Steps 3-6: front-to-back blending of the sorted pairs, in passes, buckets and groups.
 
     slope: (n, 2) depth change per pixel (depth_mode plane), or None (centre depth).
-    Returns color (T, PIX, 3), depth (T, PIX), light left (T, PIX), drawn (n,) bool, passes.
+    colors may have any number of channels C (3 for RGB); every channel is blended alike.
+    Returns color (T, PIX, C), depth (T, PIX), light left (T, PIX), drawn (n,) bool, passes.
     """
     if slope is None:
         slope = torch.zeros(len(z), 2, device=z.device, dtype=z.dtype)
@@ -220,7 +239,7 @@ def blend_pairs(
     oy, ox = torch.meshgrid(torch.arange(TILE) + 0.5, torch.arange(TILE) + 0.5, indexing="ij")
     ox, oy = ox.reshape(-1).to(dev, dtype), oy.reshape(-1).to(dev, dtype)  # (PIX,) inside a tile
 
-    color = torch.zeros(n_tiles, PIX, 3, device=dev, dtype=dtype)
+    color = torch.zeros(n_tiles, PIX, colors.shape[1], device=dev, dtype=dtype)
     depth = torch.zeros(n_tiles, PIX, device=dev, dtype=dtype)
     light = torch.ones(n_tiles, PIX, device=dev, dtype=dtype)
     drawn = torch.zeros(len(z), dtype=torch.bool, device=dev)
@@ -266,6 +285,7 @@ def blend_pairs(
                 args = (
                     px, py, mean2d[idx], A[idx], B[idx], C[idx],
                     opacities[idx] * real, colors[idx], z[idx], slope[idx], light[tg],
+                    kernel_power,
                 )  # fmt: skip
                 # Step 6, recompute: keep only the inputs; rebuild the tables in backward.
                 if torch.is_grad_enabled():
@@ -278,17 +298,23 @@ def blend_pairs(
     return color, depth, light, drawn, passes
 
 
-def blend_group(px, py, mean2d, A, B, C, opacity, color, z, slope, light_in):
+def blend_group(px, py, mean2d, A, B, C, opacity, color, z, slope, light_in, kernel_power=2.0):
     """Blending for g tiles with K blob slots each (padding has opacity 0).
 
-    px, py (g, PIX); mean2d (g, K, 2); A, B, C, opacity, z (g, K); color (g, K, 3);
+    px, py (g, PIX); mean2d (g, K, 2); A, B, C, opacity, z (g, K); color (g, K, C);
     slope (g, K, 2) depth per pixel along u, v; light_in (g, PIX) = light left after earlier
-    passes.
-    Returns color (g, PIX, 3), depth (g, PIX), light left (g, PIX).
+    passes; kernel_power p of exp(-q^(p/2) / 2).
+    Returns color (g, PIX, C), depth (g, PIX), light left (g, PIX).
     """
     dx = px[:, None, :] - mean2d[..., 0:1]  # (g, K, PIX)
     dy = py[:, None, :] - mean2d[..., 1:2]
-    power = -0.5 * (A[..., None] * dx**2 + 2 * B[..., None] * dx * dy + C[..., None] * dy**2)
+    q = A[..., None] * dx**2 + 2 * B[..., None] * dx * dy + C[..., None] * dy**2
+    if kernel_power == 2:
+        power = -0.5 * q
+    elif kernel_power == 4:
+        power = -0.5 * q * q  # same as q ** 2, cheaper
+    else:  # q >= 0 up to rounding; clamp so a tiny negative never meets a fractional power
+        power = -0.5 * q.clamp(min=0) ** (kernel_power / 2)
     alpha = (opacity[..., None] * torch.exp(power)).clamp(max=MAX_ALPHA)
 
     left = torch.cumprod(1 - alpha, dim=1)  # light left after slots 0..k

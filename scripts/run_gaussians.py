@@ -8,6 +8,15 @@ free on the map or riding on one shared surface that the photos may correct.
   uv run python scripts/run_gaussians.py --set train.slam_run=<...> train.poses=trainable  # Step 2
   uv run python scripts/run_gaussians.py --set train.slam_run=<...> surface.mode=tied     # Step 3
   uv run python scripts/run_gaussians.py --set train.slam_run=<...> surface.mode=learned  # Step 4
+  uv run python scripts/run_gaussians.py --set \
+      train.surface_ply=maps/replica_room0_fine_to_coarse/surface_fine_to_coarse_2mm_6c.ply
+
+train.surface_ply instead of a SLAM run: blobs from a surface PLY with a voxel_size per point
+(voxel-slam's fine-to-coarse maps, 1 / 2 / 4 cm), one level per voxel size. That map was fused
+at the true poses, so its cameras are the dataset's true poses, its keyframes every
+train.ply_keyframe_step-th frame. It holds no voxel volume: only surface.mode=free and
+adaptive.enabled=false; no camera re-alignment; the surface score compares the PLY's points
+and the blobs (no fused map, no detailed / flat split).
 
 1. Read the SLAM run's map.pt: the voxel map (fused from the keyframes with their final poses)
    and the pose of every frame. Everything lives in the SLAM's coordinates (frame 0 = origin).
@@ -75,16 +84,24 @@ from voxel_gaussian.optimization.refine import train
 from voxel_gaussian.optimization.shared_surface import SharedSurface
 from voxel_gaussian.slam.tsdf_icp import align
 from voxel_gaussian.tsdf.adaptive import AdaptiveMap, choose_blocks
-from voxel_gaussian.tsdf.surface import extract_points, save_ply
+from voxel_gaussian.tsdf.surface import extract_points, load_ply, save_ply
 from voxel_gaussian.tsdf.volume import TSDFVolume
 
 args = config_parser(__doc__).parse_args()
 cfg = config_from_args(args)
-if cfg.train.slam_run is None:
-    raise SystemExit("set the SLAM run folder: --set train.slam_run=<folder>")
-slam_dir = Path(cfg.train.slam_run).expanduser()
-if not slam_dir.is_absolute():
-    slam_dir = output_root() / cfg.dataset.name / slam_dir
+from_ply = cfg.train.surface_ply is not None
+if cfg.train.slam_run is None and not from_ply:
+    raise SystemExit("set --set train.slam_run=<folder> or train.surface_ply=<file>")
+if from_ply and (cfg.surface.mode != "free" or cfg.adaptive.enabled):
+    raise SystemExit("a surface PLY has no voxel volume: surface.mode=free, adaptive.enabled=false")
+if from_ply:
+    source = Path(cfg.train.surface_ply).expanduser()
+    if not source.is_absolute():
+        source = data_root() / source
+else:
+    source = Path(cfg.train.slam_run).expanduser()
+    if not source.is_absolute():
+        source = output_root() / cfg.dataset.name / source
 run_dir = start_run(cfg, args.experiment, args.set)
 device = get_device()
 background = torch.tensor(cfg.render.background, dtype=torch.float32, device=device)
@@ -93,16 +110,21 @@ torch.manual_seed(0)
 random.seed(0)
 
 # ------------------------------------------------------------------ 1. SLAM output
-saved = torch.load(slam_dir / "map.pt", weights_only=True)
-frames, poses = saved["frames"], saved["poses"].numpy()  # poses[k]: frame frames[k], T_wc
-keyframes = sorted(saved["keyframes"])  # positions in `frames`
+seq = load_sequence(cfg.dataset, data_root() / cfg.dataset.path)
+if from_ply:  # fused at the true poses: every frame, true poses, every n-th frame a keyframe
+    saved = None
+    frames, poses = list(range(len(seq.gt_poses))), seq.gt_poses
+    keyframes = list(range(0, len(frames), cfg.train.ply_keyframe_step))
+else:
+    saved = torch.load(source / "map.pt", weights_only=True)
+    frames, poses = saved["frames"], saved["poses"].numpy()  # poses[k]: frame frames[k], T_wc
+    keyframes = sorted(saved["keyframes"])  # positions in `frames`
 train_pos = keyframes[:: cfg.train.keyframe_every]
 held_pos = [(a + b) // 2 for a, b in pairwise(keyframes) if b - a >= 2]
 if len(held_pos) > cfg.train.max_heldout:  # evenly spread over the sequence
     n = cfg.train.max_heldout
     held_pos = [held_pos[round(k * (len(held_pos) - 1) / (n - 1))] for k in range(n)]
 
-seq = load_sequence(cfg.dataset, data_root() / cfg.dataset.path)
 K = seq.intrinsics.scaled(cfg.train.stride)
 
 
@@ -121,28 +143,41 @@ def load(positions):
 train_cams, train_images, train_depths = load(train_pos)
 held_cams, held_images, held_depths = load(held_pos)
 print(
-    f"SLAM run {slam_dir.name}: {len(keyframes)} keyframes; training on {len(train_cams)}, "
+    f"{'surface PLY' if from_ply else 'SLAM run'} {source.name}: {len(keyframes)} keyframes; "
+    f"training on {len(train_cams)}, "
     f"{len(held_cams)} held-out frames, {K.width}x{K.height} px, device {device} -> {run_dir}"
 )
 
 # ------------------------------------------------------------------ 2. blobs from the map
 t0 = time.time()
-vol = TSDFVolume.from_state(saved["tsdf"], device)
 ad = cfg.adaptive
-centres = poses[keyframes][:, :3, 3]
-# the detailed region: refined in adaptive runs, and used to split the surface scores in all runs
-detailed = choose_blocks(vol, cfg.tsdf.min_weight, centres, ad.share, ad.max_distance)
-amap = None
-if ad.enabled:  # the fine level: keyframes fused again, only inside the detailed blocks
-    amap = AdaptiveMap(vol, detailed, ad.fine_factor)
-    K_fuse = seq.intrinsics.scaled(saved["stride"])
-    for p in keyframes:
-        color, depth = seq.read(frames[p], saved["stride"])
-        depth = add_depth_noise(depth, frames[p], cfg.depth_noise)
-        amap.integrate(depth, color.astype(np.float32) / 255.0, poses[p], K_fuse)
-    levels = amap.surfaces(cfg.tsdf.min_weight)
+amap, vol, detailed = None, None, None
+if from_ply:  # one level per voxel size, coarsest first (as AdaptiveMap.surfaces)
+    ply_points, ply_colors, ply_normals, ply_sizes = load_ply(source)
+    if ply_sizes is None:
+        raise SystemExit(f"{source} has no voxel_size per point")
+    zero_normals = int((ply_normals.norm(dim=1) < 1e-6).sum())
+    print(f"{len(ply_points)} PLY points, {zero_normals} without a normal (blob keeps its z axis)")
+    levels = [
+        (ply_points[ply_sizes == size], ply_colors[ply_sizes == size],
+         ply_normals[ply_sizes == size], float(size))
+        for size in torch.unique(ply_sizes).flip(0)
+    ]  # fmt: skip
 else:
-    levels = [(*extract_points(vol, cfg.tsdf.min_weight), vol.voxel_size)]
+    vol = TSDFVolume.from_state(saved["tsdf"], device)
+    centres = poses[keyframes][:, :3, 3]
+    # the detailed region: refined in adaptive runs, used to split the surface scores in all runs
+    detailed = choose_blocks(vol, cfg.tsdf.min_weight, centres, ad.share, ad.max_distance)
+    if ad.enabled:  # the fine level: keyframes fused again, only inside the detailed blocks
+        amap = AdaptiveMap(vol, detailed, ad.fine_factor)
+        K_fuse = seq.intrinsics.scaled(saved["stride"])
+        for p in keyframes:
+            color, depth = seq.read(frames[p], saved["stride"])
+            depth = add_depth_noise(depth, frames[p], cfg.depth_noise)
+            amap.integrate(depth, color.astype(np.float32) / 255.0, poses[p], K_fuse)
+        levels = amap.surfaces(cfg.tsdf.min_weight)
+    else:
+        levels = [(*extract_points(vol, cfg.tsdf.min_weight), vol.voxel_size)]
 g = cfg.gaussians
 parts = [
     from_surface(p, c, n, size, g.width, g.thickness, g.opacity, g.sh_degree)
@@ -150,6 +185,7 @@ parts = [
 ]
 model = merge(parts).to(device) if len(parts) > 1 else parts[0].to(device)
 model.depth_mode = cfg.render.depth
+model.kernel_power = cfg.render.kernel_power
 level = torch.cat([torch.full((len(m.means),), k, device=device) for k, m in enumerate(parts)])
 level_vols = [vol] if amap is None else [amap.coarse, amap.fine]
 surface = None
@@ -162,9 +198,21 @@ for k, (p, _, _, size) in enumerate(levels):
     print(
         f"level {k}: {len(parts[k].means)} blobs from {len(p)} surface points ({size * 100:.1f} cm voxels)"
     )
-memory_mb = amap.memory_mb() if amap is not None else vol.memory_mb()
+if from_ply:  # the voxel map's memory, from the results.yaml saved next to the PLY
+    ply_results = source.parent / "results.yaml"
+    map_name = source.stem.removeprefix("surface_")
+    memory_mb = None
+    if ply_results.exists():
+        ply_maps = yaml.safe_load(ply_results.read_text()).get("maps", {})
+        memory_mb = ply_maps.get(map_name, {}).get("memory_mb")
+    # anchor radius in voxels of the coarsest level, as in adaptive runs (vol = the coarse map)
+    anchor_voxel = levels[0][3]
+else:
+    memory_mb = amap.memory_mb() if amap is not None else vol.memory_mb()
+    anchor_voxel = vol.voxel_size
 print(
-    f"{len(model.means)} blobs, voxel map {memory_mb:.0f} MB"
+    f"{len(model.means)} blobs, voxel map "
+    + (f"{memory_mb:.0f} MB" if memory_mb is not None else "size unknown")
     + (f" ({len(detailed)} of the 40 cm blocks refined)" if amap is not None else "")
     + f", {setup_s:.1f} s"
 )
@@ -211,7 +259,7 @@ for r in range(rounds):  # without densify: one round of refine.steps
     part = cfg.refine.steps // rounds + (cfg.refine.steps % rounds if r == rounds - 1 else 0)
     h, done = train(
         model, train_cams, train_images, train_depths, dataclasses.replace(cfg.refine, steps=part),
-        cfg.refine.anchor_radius * vol.voxel_size, background, budget, corrections, surface,
+        cfg.refine.anchor_radius * anchor_voxel, background, budget, corrections, surface,
     )  # fmt: skip
     history += [(steps_done + s, sec, p) for s, sec, p in h]
     steps_done += done
@@ -293,10 +341,11 @@ if s.score:
     ref_pts, _, ref_nrm = (x.cpu().numpy() for x in extract_points(ref_vol, t.min_weight))
     del ref_vol
     opacity = model.values()[4]
-    candidates = {
-        "fused": extract_points(vol, t.min_weight)[0],  # the single-level map
-        "blobs": model.means[opacity > 0.1].detach(),
-    }
+    candidates = {"blobs": model.means[opacity > 0.1].detach()}
+    if from_ply:
+        candidates["ply"] = ply_points.to(device)  # the PLY's surface points
+    else:
+        candidates["fused"] = extract_points(vol, t.min_weight)[0]  # the single-level map
     if amap is not None:
         candidates["adaptive"] = torch.cat([x[0] for x in amap.surfaces(t.min_weight)])
     if corrected_vol is not None:
@@ -305,10 +354,15 @@ if s.score:
         else:
             both = (corrected_vol, surface.corrected(amap.fine, 1))
             candidates["corrected"] = torch.cat([x[0] for x in amap.surfaces(t.min_weight, both)])
-    region = AdaptiveMap.__new__(AdaptiveMap)  # only its in_refined(): the detailed blocks
-    region.coarse, region.refined = vol, detailed
+    region = None
+    if vol is not None:  # only its in_refined(): the detailed blocks
+        region = AdaptiveMap.__new__(AdaptiveMap)
+        region.coarse, region.refined = vol, detailed
     for name, pts in candidates.items():
         e = surface_errors_plane(pts.cpu().numpy(), ref_pts, ref_nrm)
+        if region is None:  # a PLY map: no detailed / flat split
+            surface_scores[name] = e
+            continue
         inside = region.in_refined(pts).cpu().numpy()  # split into detailed and flat blocks
         for part, sel in (("detailed", inside), ("flat", ~inside)):
             if sel.any():
@@ -336,7 +390,7 @@ def realign(volume: TSDFVolume, cams: list[Camera]) -> list[Camera]:
 
 
 realigned = {}
-if s.realign_iters > 0:
+if s.realign_iters > 0 and vol is not None:  # a PLY map has no volume to align to
     realigned["plain_map"] = pose_accuracy(realign(vol, train_cams))
     if corrected_vol is not None:
         realigned["corrected_map"] = pose_accuracy(realign(corrected_vol, train_cams))
@@ -344,7 +398,8 @@ if s.realign_iters > 0:
 # ------------------------------------------------------------------ 6. score and save
 t0 = time.time()
 result = {
-    "slam_run": str(slam_dir),
+    "slam_run": None if from_ply else str(source),
+    "surface_ply": str(source) if from_ply else None,
     "keyframes": len(keyframes),
     "training_frames": len(train_cams),
     "heldout_frames": len(held_cams),
@@ -450,10 +505,15 @@ if surface is not None:
         f"max {st['dphi_mm']['max']:.2f} mm"
     )
 for name, e in {k: v for k, v in surface_scores.items() if isinstance(v, dict)}.items():
+    split = ""  # a PLY map has no detailed / flat split
+    if "accuracy_detailed_mm" in e or "accuracy_flat_mm" in e:
+        split = (
+            f"; detailed blocks {e.get('accuracy_detailed_mm', 0):.2f}, "
+            f"flat {e.get('accuracy_flat_mm', 0):.2f}"
+        )
     print(
         f"surface {name:9s} accuracy {e['accuracy_mm']:.2f} mm (median {e['accuracy_median_mm']:.2f}, "
-        f"{e['within_5mm']:.0%} within 5 mm; detailed blocks {e.get('accuracy_detailed_mm', 0):.2f}, "
-        f"flat {e.get('accuracy_flat_mm', 0):.2f}), completeness {e['completeness_mm']:.2f} mm"
+        f"{e['within_5mm']:.0%} within 5 mm{split}), completeness {e['completeness_mm']:.2f} mm"
     )
 for name, a in realigned.items():
     print(

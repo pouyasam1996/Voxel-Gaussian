@@ -119,12 +119,16 @@ class RefineConfig:
 @dataclass
 class TrainConfig:
     slam_run: str | None  # SLAM run folder holding map.pt (scripts/run_gaussians.py)
+    surface_ply: str | None  # or a surface PLY with voxel_size per point (voxel-slam maps)
+    ply_keyframe_step: int  # with surface_ply: the PLY was fused from every n-th frame
     stride: int  # training images: keep every n-th pixel
     keyframe_every: int  # train on every n-th keyframe (2 = half of them)
     max_heldout: int  # held-out frames: halfway between keyframes, at most this many
     poses: str  # frozen or trainable (training keyframes; the first one never moves)
 
     def __post_init__(self):
+        if self.slam_run is not None and self.surface_ply is not None:
+            raise ValueError("set train.slam_run or train.surface_ply, not both")
         if self.poses not in ("frozen", "trainable"):
             raise ValueError(f"train.poses must be frozen or trainable, got {self.poses!r}")
 
@@ -234,10 +238,13 @@ class RenderConfig:
     budget_mb: float
     background: list[float]
     depth: str  # center or plane (gaussians/renderer.py)
+    kernel_power: float  # blob kernel exp(-q^(p/2) / 2): 2 = Gaussian, 4 = flat top
 
     def __post_init__(self):
         if self.depth not in ("center", "plane"):
             raise ValueError(f"render.depth must be center or plane, got {self.depth!r}")
+        if self.kernel_power < 2:
+            raise ValueError(f"render.kernel_power must be at least 2, got {self.kernel_power}")
 
 
 @dataclass

@@ -80,6 +80,7 @@ def split_and_prune(model: Gaussians3D, positions: torch.Tensor, error, cover, s
 
     new = Gaussians3D(len(parent), sh_degree=model.sh_degree)
     new.active_sh_degree, new.depth_mode = model.active_sh_degree, model.depth_mode
+    new.kernel_power = model.kernel_power
     new = new.to(positions.device)
     for name in PARAMS:
         getattr(new, name).copy_(getattr(model, name)[parent])

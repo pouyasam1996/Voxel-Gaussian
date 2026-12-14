@@ -70,6 +70,7 @@ class Gaussians3D(nn.Module):
         self.sh_degree = sh_degree
         self.active_sh_degree = sh_degree
         self.depth_mode = "center"  # renderer.py: center or plane (render.depth)
+        self.kernel_power = 2.0  # renderer.py: 2 = Gaussian, 4 = flat top (render.kernel_power)
 
     def values(self, cam: Camera | None = None, means: torch.Tensor | None = None):
         """(means, quats, scales, colors, opacities) as valid values, in render order.
@@ -97,4 +98,5 @@ class Gaussians3D(nn.Module):
     def forward(self, cam: Camera, background=None, means=None, **tile_options):
         """image, depth, alpha, info; tile_options go to tiles.render_tiled()."""
         tile_options.setdefault("depth_mode", self.depth_mode)
+        tile_options.setdefault("kernel_power", self.kernel_power)
         return render_tiled(*self.values(cam, means), cam, background, **tile_options)

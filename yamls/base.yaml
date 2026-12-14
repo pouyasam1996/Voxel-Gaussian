@@ -219,6 +219,12 @@ refine:                    # joint training of Gaussians and camera corrections
 train:                     # Gaussians on the SLAM's map and poses (scripts/run_gaussians.py)
   slam_run: null           # SLAM run folder with map.pt: absolute, or relative to
                            # <VG_OUTPUT_ROOT>/<dataset>/ (e.g. 2026-11-22_150000_base)
+  surface_ply: null        # instead of slam_run: a surface PLY (x y z, normal, colour, voxel_size
+                           # per point) from voxel-slam's benchmark_fine_to_coarse.py, fused at
+                           # the true poses; absolute, or relative to <VG_DATA_ROOT>/ (e.g.
+                           # maps/replica_room0_fine_to_coarse/surface_fine_to_coarse_2mm_6c.ply)
+  ply_keyframe_step: 12    # with surface_ply: the PLY was fused from every 12th frame; those are
+                           # the keyframes, held-out frames lie halfway between them
   stride: 4                # training images: keep every n-th pixel (1200x680 -> 300x170)
   keyframe_every: 1        # train on every n-th keyframe (2 = half of them)
   max_heldout: 100         # held-out frames, halfway between keyframes (never fused, never trained)
@@ -311,3 +317,6 @@ render:
   depth: center            # rendered depth per blob: center (its centre's depth everywhere it
                            # covers; biased towards the camera on slanted walls) or plane (where
                            # each pixel's ray meets the blob's disc)
+  kernel_power: 2          # blob kernel exp(-q^(p/2) / 2), q = squared distance in spreads:
+                           # 2 = Gaussian; 4 = flat top (covers its cell with less spill: use
+                           # with a wider gaussians.width, e.g. 0.9; reaches 1.8 spreads, not 3.3)

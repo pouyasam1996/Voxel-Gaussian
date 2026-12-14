@@ -42,6 +42,7 @@ model = Gaussians3D(len(sd["means"]), sh_degree=run_cfg["gaussians"]["sh_degree"
 model.load_state_dict(sd)
 model = model.to(device)
 model.depth_mode = run_cfg.get("render", {}).get("depth", "center")
+model.kernel_power = run_cfg.get("render", {}).get("kernel_power", 2.0)
 white = torch.ones(3, device=device)
 poses = saved["train_poses"].numpy().astype(np.float64)
 
